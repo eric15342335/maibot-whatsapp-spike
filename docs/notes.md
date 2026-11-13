@@ -86,3 +86,9 @@ Seven read-only Codex runs: `gpt-6-luna` at xhigh on adapter.ts, translate.ts, s
 ## LLM reasoning effort default: low
 
 On `max` effort the utils model hit its token limit 12 times in the live logs (2026-11-13 audit), so `LLM_REASONING_EFFORT` now defaults to `low` in `deploy/configure_maibot.py` and in the env file template that `wa.sh` writes. `none` still drops the parameter. Secrets files made from the old template keep `max` until edited. `test/core/test_configure_defaults.py` pins the default.
+
+## Quotes of unknown messages
+
+When an inbound message quotes a message the adapter never handled, the reply segment used to be dropped and MaiBot never saw what was quoted. The adapter now reads `contextInfo.quotedMessage` (`conversation` or `extendedTextMessage.text`, other types ignored), cuts it at 200 code points with `…`, and puts `[回复了一条作者未核验的消息: <text>] ` before the message text. This is the wording MaiBot's `process_reply_component` uses when it has text but no verified author. The adapter keeps no names for quoted people, so it never names the author. Known targets still get the reply segment only. The quoted text is not logged.
+
+Review of this change (fix9a reports in `logs/reviews/`): four reviewers noted that MaiBot itself logs message text (HeartFlow at INFO, and the banned-word filter), so the quote reaches MaiBot's logs like every other message body. This is not changed: the adapter never logs it, and MaiBot's logging is outside the adapter. A core test now covers the frame shape.

@@ -178,3 +178,17 @@ test('kill switch pulled during the group-name lookup stops the forward', async 
   await emit([msg('k1', A, 'hello')])
   assert.equal(mai.frames.length, 0)
 })
+
+test('an unknown quote adds its text to the frame, and the text never reaches the logs', async () => {
+  const { mai, emit, logs } = setup()
+  const secret = '被引用的秘密内容'
+  await emit([
+    msg('uq1', A, '', {
+      message: ext('回应', { stanzaId: 'unknown1', participant: HUMAN, quotedMessage: { conversation: secret } }),
+    }),
+  ])
+  assert.deepEqual(mai.frames[0].message_segment.data, [
+    { type: 'text', data: `[回复了一条作者未核验的消息: ${secret}] 回应` },
+  ])
+  assert.ok(!JSON.stringify(logs).includes(secret))
+})

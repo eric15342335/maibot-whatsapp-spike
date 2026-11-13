@@ -245,6 +245,32 @@ test('inboundSegments: replies only to known same-group messages; mentions are d
   assert.deepEqual(seg({ mentionedJid: 'not-array' }), [{ type: 'text', data: 't' }])
 })
 
+const q = (stanzaId: string, quotedMessage: object) => ({ stanzaId, participant: HUMAN, quotedMessage })
+test('inboundSegments: an unknown quote keeps its text in MaiBot style, a known one keeps the reply segment', () => {
+  const s = new Store(null, BOT)
+  s.markSeen(K(A, HUMAN, 'q1'))
+  const seg = (context: object) => inboundSegments(BOT, A, { text: 't', time: NOW_S, context }, s)
+  const label = '回复了一条作者未核验的消息'
+  assert.deepEqual(seg(q('q2', { conversation: '原文' })), [{ type: 'text', data: `[${label}: 原文] t` }])
+  assert.deepEqual(seg(q('q2', { extendedTextMessage: { text: '长文本' } })), [
+    { type: 'text', data: `[${label}: 长文本] t` },
+  ])
+  const cut = seg(q('q2', { conversation: 'x'.repeat(250) }))[0]?.data
+  assert.equal(cut, `[${label}: ${'x'.repeat(200)}…] t`)
+  const emoji = seg(q('q2', { conversation: '😀'.repeat(201) }))[0]?.data
+  assert.equal(emoji, `[${label}: ${'😀'.repeat(200)}…] t`, 'cut on a code point boundary')
+  assert.deepEqual(seg(q('q1', { conversation: '原文' })), [
+    { type: 'reply', data: K(A, HUMAN, 'q1') },
+    { type: 'text', data: 't' },
+  ])
+  const noWho = { stanzaId: 'q2', quotedMessage: { conversation: '无人' } }
+  assert.deepEqual(seg(noWho), [{ type: 'text', data: `[${label}: 无人] t` }])
+  assert.deepEqual(seg({ ...noWho, participant: 'nobody' }), [{ type: 'text', data: `[${label}: 无人] t` }])
+  assert.deepEqual(seg(q('q2', { imageMessage: {} })), [{ type: 'text', data: 't' }])
+  assert.deepEqual(seg(q('q2', { conversation: '   ' })), [{ type: 'text', data: 't' }])
+  assert.deepEqual(seg({ ...q('q2', { conversation: '别群' }), remoteJid: B }), [{ type: 'text', data: 't' }])
+})
+
 const nickOf = (nickname: unknown) =>
   inboundFrame({ account: BOT, id: 'i', time: 1, group: { id: A, name: 'g' }, sender: HUMAN, nickname, segments: [] })
     .message_info.user_info.user_nickname

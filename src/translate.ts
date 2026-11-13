@@ -75,6 +75,20 @@ export function readText(
   return ok({ text, time, context })
 }
 
+const QUOTE_CAP = 200
+
+/**
+ * MaiBot's own rendering of a reply whose author it cannot verify. Used when the quoted message is not one this adapter
+ * knows, so MaiBot still sees what was quoted. The author is never named: the adapter keeps no names for quoted people.
+ */
+function quotedPrefix(q: proto.IMessage | null | undefined): string {
+  const raw = q?.conversation ?? q?.extendedTextMessage?.text
+  if (typeof raw !== 'string' || !raw.trim()) return ''
+  const chars = Array.from(raw.trim())
+  const body = chars.length > QUOTE_CAP ? `${chars.slice(0, QUOTE_CAP).join('')}…` : chars.join('')
+  return `[回复了一条作者未核验的消息: ${body}] `
+}
+
 /**
  * Build segments: a reply (only to a known message in the same chat), then mentions, then the text.
  * `chat` is the key namespace (group jid, or the sender's canonical id in a private chat). `rawChats` are the jids
@@ -89,6 +103,7 @@ export function inboundSegments(
 ): Segment[] {
   const segs: Segment[] = []
   const ctx = c.context
+  let text = c.text
   if (
     typeof ctx?.stanzaId === 'string' &&
     STANZA_ID.test(ctx.stanzaId) &&
@@ -99,13 +114,14 @@ export function inboundSegments(
       const qid = messageKey(account, chat, dir.canonical(qp), ctx.stanzaId)
       const target = dir.replyTarget(chat, qid)
       if (target) segs.push({ type: 'reply', data: target })
-    }
+      else text = quotedPrefix(ctx.quotedMessage) + text
+    } else text = quotedPrefix(ctx.quotedMessage) + text
   }
   const mentioned = Array.isArray(ctx?.mentionedJid) ? ctx.mentionedJid : []
   for (const j of new Set(mentioned.slice(0, MAX_SEGMENTS).map(normJid))) {
     if (isUserJid(j)) segs.push({ type: 'at', data: dir.canonical(j) })
   }
-  segs.push({ type: 'text', data: c.text })
+  segs.push({ type: 'text', data: text })
   return segs
 }
 

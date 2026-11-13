@@ -4,7 +4,7 @@ import { createInterface } from 'node:readline'
 import { Adapter } from '../../src/adapter.ts'
 import { DEFAULT_LIMITS } from '../../src/config.ts'
 import { Store } from '../../src/store.ts'
-import { A, B, BOT, HUMAN, HUMAN_LID, SELF_LID, ext, fakeMai, fakeWa, msg } from '../helpers.ts'
+import { A, B, BOT, HUMAN, HUMAN_LID, OTHER, SELF_LID, ext, fakeMai, fakeWa, msg } from '../helpers.ts'
 
 const store = new Store(null, BOT, { selfLid: SELF_LID })
 const wa = fakeWa()
@@ -38,6 +38,11 @@ for await (const line of createInterface({ input: process.stdin })) {
           participantAlt: HUMAN,
           ts: now(),
           message: ext('@999 你好', { stanzaId: 'amb', participant: HUMAN, mentionedJid: [SELF_LID] }),
+        }),
+        msg('uq', A, '', {
+          participant: OTHER,
+          ts: now(),
+          message: ext('回应', { stanzaId: 'gone', participant: HUMAN, quotedMessage: { conversation: '旧话' } }),
         }),
       ],
     })

@@ -107,8 +107,8 @@ def test_inbound_frames_become_session_messages(bridge: AdapterBridge, monkeypat
     warnings: list[str] = []
     monkeypatch.setattr("src.platform_io.route_key_factory.logger.warning", warnings.append)
     frames = bridge.call(op="inbound")["frames"]
-    assert len(frames) == 2
-    (msg, route), (cmd, _) = (to_session(f) for f in frames)
+    assert len(frames) == 3
+    (msg, route), (cmd, _), (quoted, _) = (to_session(f) for f in frames)
     assert route == RouteKey("whatsapp", BOT)
     assert not warnings, "top-level account_id is used, so no legacy routing warning"
     assert (msg.platform, msg.account_id, msg.message_id) == ("whatsapp", BOT, frames[0]["message_info"]["message_id"])
@@ -126,6 +126,9 @@ def test_inbound_frames_become_session_messages(bridge: AdapterBridge, monkeypat
     assert isinstance(text, TextComponent)
     assert text.text == "@999 你好"
     assert cmd.message_info.user_info.user_id == HUMAN, "LID sender resolved through verified participantAlt"
+    (qtext,) = quoted.raw_message.components
+    assert isinstance(qtext, TextComponent)
+    assert qtext.text == "[回复了一条作者未核验的消息: 旧话] 回应", "an unknown quote keeps its text as plain text"
 
 
 @pytest.mark.usefixtures("configured")

@@ -12,7 +12,7 @@ Bridges allowlisted WhatsApp groups, and private chats when `WA_PRIVATE_CHATS=1`
    docker build -f Dockerfile.test -t maibot-wa-test .
    ```
 
-2. Run the Node checks (format, lint, types, unused code, 86 tests):
+2. Run the Node checks (format, lint, types, unused code, 88 tests):
 
    ```bash
    docker run --rm -v "$PWD:/work" -v mwa-node-modules:/work/node_modules maibot-wa-test sh -c 'bun install --frozen-lockfile && bun run check'
@@ -128,6 +128,7 @@ Both directions deliver each message at most once.
 
 - The Baileys session code (`src/live.ts`) has run only against fakes.
 - Media, reactions, edits, view-once and disappearing messages are dropped. Private chats are off unless `WA_PRIVATE_CHATS=1`. With it on, anyone can DM the bot, and the bot replies only to people who messaged it first (it remembers up to 5000). Status, broadcast and channel messages are always dropped.
+- When someone quotes a message the adapter does not know, the quoted text (plain or extended text only, cut at 200 characters) is put in front of the message as `[回复了一条作者未核验的消息: <text>] `, MaiBot's own wording for a reply whose author it cannot verify. The text is never logged.
 - The quote cache is in memory. After a restart, replies to older messages go out without the quote.
 - Rate-limit state is in memory and resets on restart.
 - The reconnect counter resets after each verified connection. A link that verifies and then keeps dropping is slowed only by the backoff.
