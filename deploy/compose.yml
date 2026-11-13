@@ -24,6 +24,12 @@ services:
       - maibot-bots:/MaiMBot/bots
     # The LLM server runs on the host. Docker Desktop resolves host.docker.internal to it (IPv4).
     stop_grace_period: 90s
+    # Docker keeps at most 5 files of 10 MB per service (`docker logs`). MaiBot's own file logs live in the maibot-bots volume.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     restart: unless-stopped
 
   adapter:
@@ -39,6 +45,11 @@ services:
       - wa-auth:/data/auth
       - wa-state:/data/state
     stop_grace_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     # No automatic restart during the pilot: a logged-out or banned session should stay down until you look.
     restart: "no"
 

@@ -31,6 +31,8 @@ Everything goes through `deploy/wa.sh`. Run `deploy/wa.sh help` for the command 
 | WhatsApp session, adapter state | Docker volumes `maibot-wa_wa-auth`, `maibot-wa_wa-state` |
 | MaiBot patches | `deploy/maibot_patches.py`, applied by `Dockerfile.maibot` (image `maibot-core:03347c9-wa`) and by the core gate's `conftest.py` |
 | MaiBot config | volume `maibot-wa_maibot-bots`, file `/MaiMBot/bots/<id>/config/bot_config.toml`; models in `/MaiMBot/host/model_catalog.toml` |
+| MaiBot file logs | volume `maibot-wa_maibot-bots`, `/MaiMBot/bots/<id>/logs/app_*.log.jsonl` (DEBUG, JSON lines, 5 MiB per file, 30 files). The bot runtime's file of the current run is the biggest recent one (small files are plugin runners): `docker compose exec maibot sh -c 'cd /MaiMBot/bots/*/logs && tail -n 50 "$(ls -S app_*.jsonl \| head -1)"'` (run from `deploy/`). The files in `/MaiMBot/logs` (volume `maibot-logs`) belong to the host process and are normally empty (host warnings and errors can land there). These files contain chat text, so do not paste them |
+| Docker logs | `docker logs` and `wa.sh logs` rotate: 5 files of 10 MB per service (`logging` in `compose.yml`, applied when the container is recreated) |
 | MaiBot WebUI | http://127.0.0.1:18001 |
 | LLM | on the host; containers reach it at `host.docker.internal` |
 
