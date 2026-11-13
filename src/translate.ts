@@ -1,7 +1,7 @@
 // Converts WhatsApp messages to MaiBot legacy frames and back. Pure functions: no IO, no clock, no writes.
 // Checks return a Result, so the caller sees the reason for each rejection.
 import { jidDecode, jidNormalizedUser, type proto, type WAMessage } from 'baileys'
-import { LID_JID, PN_JID } from './config.ts'
+import { GROUP_JID, LID_JID, PN_JID } from './config.ts'
 
 const PLATFORM = 'whatsapp'
 export const STANZA_ID = /^[A-Za-z0-9._:-]{1,128}$/
@@ -26,6 +26,13 @@ export interface Directory {
 }
 
 export const isUserJid = (x: unknown): x is string => typeof x === 'string' && (PN_JID.test(x) || LID_JID.test(x))
+
+/** What kind of chat a message came from. Status updates, broadcast lists, newsletters and anything else are 'other'. */
+export function chatKind(jid: unknown): 'group' | 'private' | 'other' {
+  if (typeof jid !== 'string') return 'other'
+  if (GROUP_JID.test(jid)) return 'group'
+  return isUserJid(normJid(jid)) ? 'private' : 'other'
+}
 export function normJid(x: unknown): string {
   if (typeof x !== 'string') return ''
   try {
@@ -68,19 +75,29 @@ export function readText(
   return ok({ text, time, context })
 }
 
-/** Build segments: a reply (only to a known message in the same group), then mentions, then the text. */
-export function inboundSegments(account: string, group: string, c: TextContent, dir: Directory): Segment[] {
+/**
+ * Build segments: a reply (only to a known message in the same chat), then mentions, then the text.
+ * `chat` is the key namespace (group jid, or the sender's canonical id in a private chat). `rawChats` are the jids
+ * WhatsApp may use for that chat in a quote's remoteJid.
+ */
+export function inboundSegments(
+  account: string,
+  chat: string,
+  c: TextContent,
+  dir: Directory,
+  rawChats: readonly string[] = [chat],
+): Segment[] {
   const segs: Segment[] = []
   const ctx = c.context
   if (
     typeof ctx?.stanzaId === 'string' &&
     STANZA_ID.test(ctx.stanzaId) &&
-    (!ctx.remoteJid || ctx.remoteJid === group)
+    (!ctx.remoteJid || rawChats.includes(normJid(ctx.remoteJid)))
   ) {
     const qp = normJid(ctx.participant)
     if (isUserJid(qp)) {
-      const qid = messageKey(account, group, dir.canonical(qp), ctx.stanzaId)
-      const target = dir.replyTarget(group, qid)
+      const qid = messageKey(account, chat, dir.canonical(qp), ctx.stanzaId)
+      const target = dir.replyTarget(chat, qid)
       if (target) segs.push({ type: 'reply', data: target })
     }
   }
@@ -96,8 +113,8 @@ export type InboundFrameInput = {
   account: string
   id: string
   time: number
-  group: string
-  groupName: string
+  /** Omitted for a private chat. */
+  group?: { id: string; name: string }
   sender: string
   nickname: unknown
   segments: Segment[]
@@ -110,7 +127,7 @@ export function inboundFrame(i: InboundFrameInput) {
       platform: PLATFORM,
       message_id: i.id,
       time: i.time,
-      group_info: { platform: PLATFORM, group_id: i.group, group_name: i.groupName },
+      ...(i.group ? { group_info: { platform: PLATFORM, group_id: i.group.id, group_name: i.group.name } } : {}),
       user_info: { platform: PLATFORM, user_id: i.sender, user_nickname: nick, user_cardname: null },
       additional_config: { platform_io_account_id: i.account },
     },
@@ -120,13 +137,24 @@ export function inboundFrame(i: InboundFrameInput) {
 }
 
 // outbound
-export type SendPlan = { group: string; mid: string; time: number; text: string; mentions: string[]; quoteKey?: string }
+/** `group` is the chat key (group jid, or the person's canonical id for a private chat). `to` is the jid to send to. */
+export type SendPlan = {
+  group: string
+  to: string
+  private: boolean
+  mid: string
+  time: number
+  text: string
+  mentions: string[]
+  quoteKey?: string
+}
 export type OutboundReject =
   | 'custom'
   | 'frame'
   | 'json'
   | 'platform'
   | 'group'
+  | 'private'
   | 'message-id'
   | 'account'
   | 'receiver'
@@ -145,8 +173,10 @@ export type OutboundPolicy = {
   maxAgeSec: number
   nowSec: number
   memberJid(group: string, canonical: string): string | undefined
-  /** WhatsApp key of the bot's own message that MaiBot calls `mid` in this group. */
-  ownActual(group: string, mid: string): string | undefined
+  /** WhatsApp key of the bot's own message that MaiBot calls `mid` in this chat. */
+  ownActual(chat: string, mid: string): string | undefined
+  /** Where to send a private reply to this person. Undefined if they never messaged the bot, or private chats are off. */
+  dmJid?(canonical: string): string | undefined
 }
 
 /** Outbound frames older than this are dropped. MaiBot replies can take a while, so the floor is 10 minutes. */
@@ -165,17 +195,30 @@ export function parseOutbound(raw: unknown, p: OutboundPolicy): Result<SendPlan,
   }
   if (frame?.is_custom_message) return fail('custom')
   const info = frame?.message_info
-  const group = info?.group_info?.group_id
   const mid = info?.message_id
+  const recv = info?.receiver_info
   if (info?.platform !== PLATFORM) return fail('platform')
-  if (typeof group !== 'string' || !p.groups.has(group)) return fail('group')
+  let group: string
+  let to: string
+  const isPrivate = info.group_info == null
+  if (!isPrivate) {
+    group = to = info.group_info.group_id
+    if (typeof group !== 'string' || !p.groups.has(group)) return fail('group')
+  } else {
+    // A private reply names the person in receiver_info.user_info. Only people who messaged the bot can get one.
+    const target = recv?.user_info?.user_id
+    if (recv?.group_info != null || typeof target !== 'string') return fail('receiver')
+    const dm = p.dmJid?.(target)
+    if (!dm) return fail('private')
+    group = target
+    to = dm
+  }
   if (typeof mid !== 'string' || !MAI_ID.test(mid)) return fail('message-id')
   for (const a of [frame.account_id, info.additional_config?.platform_io_account_id]) {
     if (a != null && a !== p.account) return fail('account')
   }
-  const recv = info.receiver_info
   // MaiBot sets receiver_info.group_info to the target group on group replies. Any other receiver is rejected.
-  if (recv != null && recv.group_info?.group_id !== group) return fail('receiver')
+  if (!isPrivate && recv != null && recv.group_info?.group_id !== group) return fail('receiver')
   const t = info.time == null ? NaN : Number(info.time)
   if (!Number.isFinite(t) || t <= 0 || t > p.nowSec + FUTURE_SKEW_SEC) return fail('time')
   if (isStale(t, p.nowSec, p.maxAgeSec)) return fail('stale')
@@ -193,6 +236,8 @@ export function parseOutbound(raw: unknown, p: OutboundPolicy): Result<SendPlan,
       // messages. Anything else is ignored and the text goes out unquoted.
       if (s.data.startsWith(`wa1|${p.account}|${group}|`)) quoteKey = s.data
       else quoteKey = p.ownActual(group, s.data) ?? quoteKey
+    } else if (s?.type === 'at' && isPrivate) {
+      // Nobody else is in a private chat, so a mention adds nothing. It is dropped and the text still goes out.
     } else if (s?.type === 'at') {
       const target = typeof s.data === 'string' ? s.data : s.data?.target_user_id
       if (typeof target !== 'string') return fail('mention')
@@ -203,5 +248,5 @@ export function parseOutbound(raw: unknown, p: OutboundPolicy): Result<SendPlan,
     } else return fail('unsupported-segment')
   }
   if (!text.trim() || text.length > p.maxTextLength) return fail('text')
-  return ok({ group, mid, time: t, text, mentions, ...(quoteKey ? { quoteKey } : {}) })
+  return ok({ group, to, private: isPrivate, mid, time: t, text, mentions, ...(quoteKey ? { quoteKey } : {}) })
 }

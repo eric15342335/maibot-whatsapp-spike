@@ -24,6 +24,8 @@ export type Config = Limits & {
   authDir: string
   stateDir: string
   killFile: string
+  /** Forward private chats to MaiBot and let it reply to people who messaged the bot first. */
+  privateChats: boolean
 }
 
 export const DEFAULT_LIMITS: Limits = {
@@ -77,6 +79,9 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     sendTimeoutMs: int(env, 'WA_SEND_TIMEOUT_MS', DEFAULT_LIMITS.sendTimeoutMs, 1000, 120000, errors),
     maxTextLength: DEFAULT_LIMITS.maxTextLength,
   }
+  const pc = env.WA_PRIVATE_CHATS ?? ''
+  if (!['', '0', '1'].includes(pc)) errors.push('WA_PRIVATE_CHATS must be 0 or 1')
   if (errors.length) throw new ConfigError(errors.join('; '))
-  return { ...limits, botJid, botLid, groups, maibotUrl, maibotToken, authDir, stateDir, killFile }
+  const privateChats = pc === '1'
+  return { ...limits, botJid, botLid, groups, maibotUrl, maibotToken, authDir, stateDir, killFile, privateChats }
 }

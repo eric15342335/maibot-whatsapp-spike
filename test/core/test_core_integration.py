@@ -188,6 +188,51 @@ async def test_outbound_via_actual_broker_and_legacy_driver(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("configured")
+async def test_private_chat_round_trip(bridge: AdapterBridge, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A DM becomes a private SessionMessage, and MaiBot's private reply reaches the jid the person wrote from."""
+    (frame,) = bridge.call(op="dm")["frames"]
+    incoming, route = to_session(frame)
+    assert route == RouteKey("whatsapp", BOT)
+    assert incoming.message_info.group_info is None
+    assert incoming.message_info.user_info.user_id == HUMAN, "LID chat resolved through remoteJidAlt"
+
+    # Shaped like send_service output for a private stream: the bot is the sender, the person is the target.
+    out: Json = {
+        "message_info": {
+            "platform": "whatsapp",
+            "message_id": "mai-core-dm",
+            "time": frame["message_info"]["time"],
+            "user_info": {"platform": "whatsapp", "user_id": BOT, "user_nickname": "小鲸"},
+            "additional_config": {"platform_io_target_user_id": HUMAN},
+        },
+        "message_segment": {
+            "type": "seglist",
+            "data": [{"type": "reply", "data": incoming.message_id}, {"type": "text", "data": REPLY_TEXT}],
+        },
+    }
+    reply = SessionMessage.from_maim_message(MessageBase.from_dict(out), route_key=RouteKey("whatsapp", BOT))
+    await reply.process()
+    transport = FakeTransport()
+    monkeypatch.setattr(sender, "get_global_api", lambda: transport)
+    manager = PlatformIOManager()
+    await manager.ensure_send_pipeline_ready()
+    batch = await manager.send_message(reply, RouteKey("whatsapp", BOT))
+    assert [r.status for r in batch.receipts] == [DeliveryStatus.SENT], [r.error for r in batch.receipts]
+    assert len(transport.captured) == 1
+    captured = transport.captured[0]
+    assert captured["message_info"]["receiver_info"]["user_info"]["user_id"] == HUMAN
+    result = bridge.call(op="deliver", frame=captured)
+    assert result["sends"] == [{"group": "321@lid", "content": {"text": REPLY_TEXT}, "quoted": "dm1"}]
+
+    # The same reply aimed at someone who never wrote to the bot is refused.
+    info = captured["message_info"]
+    stranger = {**info, "message_id": "t4", "receiver_info": {"user_info": {"user_id": "222@s.whatsapp.net"}}}
+    assert bridge.call(op="deliver", frame={**captured, "message_info": stranger})["sends"] == []
+    await manager.stop()
+
+
+@pytest.mark.asyncio
 async def test_without_bot_platforms_no_whatsapp_route(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(global_config.bot, "platforms", [])
     manager = PlatformIOManager()

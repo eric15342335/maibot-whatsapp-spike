@@ -17,13 +17,15 @@ type State = {
   pairs: Record<string, string> // lid -> pn (verified only)
   members: Record<string, Record<string, string>> // group -> canonical -> raw jid in group addressing mode
   seen: Record<string, number> // message key -> first seen ms
-  outbound: Record<string, Outbound> // "<group>|<mai message id>" -> reservation
+  outbound: Record<string, Outbound> // "<chat>|<mai message id>" -> reservation; chat is a group jid or a canonical user id
+  dms?: Record<string, string> // canonical user -> jid they last messaged the bot from (private replies go there)
 }
 
 const SEEN_TTL_MS = 2 * 24 * 3600 * 1000
 const OUTBOUND_TTL_MS = 7 * 24 * 3600 * 1000
 const MAX_SEEN = 20000
 const MAX_OUTBOUND = 5000
+const MAX_DMS = 5000
 
 export class Store implements Directory {
   readonly file: string | null
@@ -115,6 +117,17 @@ export class Store implements Directory {
     return this.s.members[group]?.[canonical]
   }
 
+  // private chats
+  /** Remember where a person messaged the bot from. Only these people can get a private reply. */
+  noteDm(canonical: string, raw: string): void {
+    const dms = (this.s.dms ??= {})
+    delete dms[canonical] // re-insert so the oldest entries are first when the cap trims
+    dms[canonical] = raw
+  }
+  dmJid(canonical: string): string | undefined {
+    return this.s.dms?.[canonical]
+  }
+
   // dedupe
   seen(key: string): boolean {
     return key in this.s.seen
@@ -130,16 +143,16 @@ export class Store implements Directory {
   setOutbound(key: string, status: OutboundStatus, actual?: string): void {
     this.s.outbound[key] = { status, at: this.now(), byMid: true, ...(actual ? { actual } : {}) }
   }
-  /** WhatsApp key of a message this adapter sent to the group for MaiBot id `mid`, once WhatsApp confirmed it. */
-  ownActual(group: string, mid: string): string | undefined {
-    const o = this.s.outbound[`${group}|${mid}`]
+  /** WhatsApp key of a message this adapter sent to the chat for MaiBot id `mid`, once WhatsApp confirmed it. */
+  ownActual(chat: string, mid: string): string | undefined {
+    const o = this.s.outbound[`${chat}|${mid}`]
     return o?.status === 'sent' ? o.actual : undefined
   }
 
   /** The id MaiBot uses for a message with this WhatsApp key, or undefined if this adapter never forwarded or sent it. */
-  replyTarget(group: string, key: string): string | undefined {
+  replyTarget(chat: string, key: string): string | undefined {
     if (this.seen(key)) return key
-    const prefix = `${group}|`
+    const prefix = `${chat}|`
     for (const [k, o] of Object.entries(this.s.outbound)) {
       if (o.actual === key && k.startsWith(prefix)) return o.byMid ? k.slice(prefix.length) : key
     }
@@ -160,6 +173,8 @@ export class Store implements Directory {
       MAX_OUTBOUND,
       v => v.at,
     )
+    const dms = Object.keys(this.s.dms ?? {})
+    for (const k of dms.slice(0, Math.max(0, dms.length - MAX_DMS))) delete this.s.dms![k]
     if (!this.file) return
     const tmp = this.file + '.tmp'
     const fd = openSync(tmp, 'w', 0o600)

@@ -6,6 +6,7 @@ import { GROUP_JID, LID_JID, PN_JID, type Limits } from './config.ts'
 import type { Store } from './store.ts'
 import {
   STANZA_ID,
+  chatKind,
   inboundFrame,
   inboundSegments,
   isUserJid,
@@ -50,6 +51,8 @@ export type AdapterOptions = Limits & {
   log?: Log
   now?: () => number
   sleep?: (ms: number) => Promise<void>
+  /** Forward private chats and allow replies to people who messaged first. Off by default. */
+  privateChats?: boolean
 }
 
 /** Error text for logs: long digit runs (phone numbers, ids) masked, length capped. */
@@ -113,7 +116,7 @@ export class Adapter {
   readonly sendsEnabled = new Set<string>()
   /** Epoch ms until which WhatsApp restricts this account (reachout time lock). No sends before then. */
   pausedUntil = 0
-  readonly dropped = { queue: 0, stale: 0, maiDown: 0, rate: 0 }
+  readonly dropped = { queue: 0, stale: 0, maiDown: 0, rate: 0, private: 0, otherChat: 0 }
   #wa: WaSocket | null = null
   readonly #o: AdapterOptions
   readonly #groups: ReadonlySet<string>
@@ -207,13 +210,18 @@ export class Adapter {
   async #receiveOne(m: WAMessage): Promise<void> {
     if (this.#killed()) return
     const k = m?.key
-    const group = k?.remoteJid
-    if (!k || typeof group !== 'string' || !this.#groups.has(group) || k.fromMe) return
-    if (typeof k.id !== 'string' || !STANZA_ID.test(k.id)) return
+    if (!k || k.fromMe || typeof k.id !== 'string' || !STANZA_ID.test(k.id)) return
+    const kind = chatKind(k.remoteJid)
+    if (kind === 'other') return void this.dropped.otherChat++ // status updates, broadcast lists, newsletters
+    if (kind === 'private' && !this.#o.privateChats) return void this.dropped.private++
+    const chatJid = k.remoteJid as string
+    if (kind === 'group' && !this.#groups.has(chatJid)) return
     const { store } = this.#o
-    const raw = normJid(k.participant)
+    const isGroup = kind === 'group'
+    const raw = normJid(isGroup ? k.participant : chatJid)
     if (!isUserJid(raw)) return
-    this.#learnAlt(raw, normJid(k.participantAlt))
+    const alt = normJid(isGroup ? k.participantAlt : k.remoteJidAlt)
+    this.#learnAlt(raw, alt)
     if (store.isSelf(raw)) return
 
     const content = readText(m, this.#o.maxTextLength, this.#o.maxAgeSec, this.#now() / 1000)
@@ -222,17 +230,24 @@ export class Adapter {
       return
     }
 
-    const sender = store.addMember(group, raw)
-    const id = this.#key(group, sender, k.id)
+    // A private chat is keyed by the person's canonical id, so a PN and a LID for the same person share one chat.
+    const sender = isGroup ? store.addMember(chatJid, raw) : store.canonical(raw)
+    const chat = isGroup ? chatJid : sender
+    const id = this.#key(chat, sender, k.id)
     if (store.seen(id)) return
-    const segments = inboundSegments(this.#o.account, group, content.value, store)
+    const rawChats = isGroup ? [chatJid] : [raw, ...(isUserJid(alt) ? [alt] : [])]
+    const segments = inboundSegments(this.#o.account, chat, content.value, store, rawChats)
 
     // Save the dedupe key before forwarding. After a crash MaiBot may miss this message, but it will not get it twice and reply twice.
+    if (!isGroup) store.noteDm(sender, raw)
     store.markSeen(id)
     store.save()
     this.#quotes.set(id, m)
-    const groupName = await this.#groupName(group)
-    if (this.#killed()) return // the metadata lookup can take seconds; the operator may have pulled the switch meanwhile
+    let group: { id: string; name: string } | undefined
+    if (isGroup) {
+      group = { id: chatJid, name: await this.#groupName(chatJid) }
+      if (this.#killed()) return // the metadata lookup can take seconds; the operator may have pulled the switch meanwhile
+    }
     if (!this.#o.mai.connected) {
       this.dropped.maiDown++
       this.#log('drop', { reason: 'maibot-down' })
@@ -243,14 +258,14 @@ export class Adapter {
         account: this.#o.account,
         id,
         time: content.value.time,
-        group,
-        groupName,
+        ...(group ? { group } : {}),
         sender,
         nickname: m.pushName,
         segments,
       }),
     )
-    this.#log('inbound', { group, segments: segments.length })
+    // Private chats are logged without the person's id.
+    this.#log('inbound', { ...(isGroup ? { group: chatJid } : { chat: 'private' }), segments: segments.length })
   }
 
   /** Link a verified LID and PN pair and save it at once, so it survives even if this message is dropped later. */
@@ -293,6 +308,7 @@ export class Adapter {
       nowSec: this.#now() / 1000,
       memberJid: (g, c) => store.memberJid(g, c),
       ownActual: (g, m) => store.ownActual(g, m),
+      ...(this.#o.privateChats ? { dmJid: (c: string) => store.dmJid(c) } : {}),
     })
     if (!parsed.ok) {
       if (parsed.reason !== 'custom') reject(parsed.reason)
@@ -300,7 +316,8 @@ export class Adapter {
     }
     const plan = parsed.value
     if (this.#killed()) return reject('kill-switch')
-    if (!this.sendsEnabled.has(plan.group)) return reject('sends-disabled')
+    // Groups need membership confirmed on this connection. Private replies need any verified connection.
+    if (plan.private ? !this.sendsEnabled.size : !this.sendsEnabled.has(plan.group)) return reject('sends-disabled')
     if (this.pausedUntil > this.#now()) return reject('account-restricted')
     const quoted = plan.quoteKey ? this.#quotes.get(plan.quoteKey) : undefined // unknown or expired quote: send as plain text
 
@@ -323,25 +340,26 @@ export class Adapter {
     store.save()
     this.#lastSend = this.#now()
     this.#recentSends.push(this.#lastSend)
+    const where = plan.private ? 'private' : plan.group // logs never carry a person's id
     const content = { text: plan.text, ...(plan.mentions.length ? { mentions: plan.mentions } : {}) }
     let result: WAMessage | undefined
     try {
-      result = await withTimeout(wa.sendMessage(plan.group, content, quoted ? { quoted } : {}), this.#o.sendTimeoutMs)
+      result = await withTimeout(wa.sendMessage(plan.to, content, quoted ? { quoted } : {}), this.#o.sendTimeoutMs)
     } catch (e) {
-      return this.#uncertain(rkey, plan.group, errMessage(e))
+      return this.#uncertain(rkey, where, errMessage(e))
     }
     const rid = result?.key?.id
-    if (!result || !rid || result.key.remoteJid !== plan.group || !STANZA_ID.test(rid)) {
-      return this.#uncertain(rkey, plan.group, 'no-confirmed-id')
+    if (!result || !rid || normJid(result.key.remoteJid) !== normJid(plan.to) || !STANZA_ID.test(rid)) {
+      return this.#uncertain(rkey, where, 'no-confirmed-id')
     }
     const actual = this.#key(plan.group, this.#o.account, rid)
     store.setOutbound(rkey, 'sent', actual)
     store.save()
     this.#quotes.set(actual, result)
-    if (result.message) this.#own.set(`${plan.group}|${rid}`, result.message)
+    if (result.message) this.#own.set(`${result.key.remoteJid}|${rid}`, result.message)
     // No message_id_echo: MaiBot would rename the message in its database but not in the planner's live history,
     // and quotes would then point at an id the planner cannot find. Inbound quotes map back to plan.mid instead.
-    this.#log('sent', { group: plan.group, mentions: plan.mentions.length, quoted: !!quoted })
+    this.#log('sent', { group: where, mentions: plan.mentions.length, quoted: !!quoted })
   }
 
   #takeRateSlot(): boolean {

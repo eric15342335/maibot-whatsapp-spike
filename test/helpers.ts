@@ -21,6 +21,7 @@ export const K = (group: string, sender: string, id: string) => `wa1|${BOT}|${gr
 type MsgOpts = {
   participant?: string
   participantAlt?: string
+  remoteJidAlt?: string
   fromMe?: boolean
   ts?: number
   message?: object
@@ -35,6 +36,7 @@ export function msg(id: string, group: string, text = '你好', o: MsgOpts = {})
   }) as WAMessage
   // Baileys runtime-only fields are lost by protobuf conversion; reattach like decode-wa-message does.
   if (o.participantAlt) m.key.participantAlt = o.participantAlt
+  if (o.remoteJidAlt) m.key.remoteJidAlt = o.remoteJidAlt
   return m
 }
 export const ext = (text: string, contextInfo: object) => ({ extendedTextMessage: { text, contextInfo } })

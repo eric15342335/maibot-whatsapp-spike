@@ -1,5 +1,5 @@
 // Line-oriented bridge used by the Python core-integration test: real Adapter, fake WhatsApp socket.
-// stdin:  {"op":"inbound"} | {"op":"deliver","frame":{...}}   stdout: one JSON result per line.
+// stdin:  {"op":"inbound"} | {"op":"dm"} | {"op":"deliver","frame":{...}}   stdout: one JSON result per line.
 import { createInterface } from 'node:readline'
 import { Adapter } from '../../src/adapter.ts'
 import { DEFAULT_LIMITS } from '../../src/config.ts'
@@ -16,6 +16,7 @@ const adapter = new Adapter({
   groups: [A, B],
   store,
   mai,
+  privateChats: true,
   sleep: async () => {},
 })
 adapter.attach(wa)
@@ -39,6 +40,11 @@ for await (const line of createInterface({ input: process.stdin })) {
         }),
       ],
     })
+  } else if (req.op === 'dm') {
+    // Baileys 7 addresses a DM by the person's LID and gives the phone number in remoteJidAlt.
+    const m = msg('dm1', HUMAN_LID, '私聊你好', { ts: now() })
+    m.key.remoteJidAlt = HUMAN
+    wa.ev.emit('messages.upsert', { type: 'notify', messages: [m] })
   } else if (req.op === 'deliver') {
     adapter.onFrame(JSON.stringify(req.frame))
   }

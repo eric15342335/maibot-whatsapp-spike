@@ -245,7 +245,7 @@ test('inboundSegments: replies only to known same-group messages; mentions are d
 })
 
 const nickOf = (nickname: unknown) =>
-  inboundFrame({ account: BOT, id: 'i', time: 1, group: A, groupName: 'g', sender: HUMAN, nickname, segments: [] })
+  inboundFrame({ account: BOT, id: 'i', time: 1, group: { id: A, name: 'g' }, sender: HUMAN, nickname, segments: [] })
     .message_info.user_info.user_nickname
 
 test('inboundFrame: nickname is trimmed, capped at 64 chars, and has a default', () => {
@@ -317,6 +317,8 @@ const accepted = (raw: unknown) => {
 test('parseOutbound: accepted shapes', () => {
   assert.deepEqual(accepted(out([T], {}, { account_id: BOT })), {
     group: A,
+    to: A,
+    private: false,
     mid: 'mai-1',
     time: NOW_S,
     text: 'hi',
@@ -336,6 +338,8 @@ test('parseOutbound: accepted shapes', () => {
   )
   assert.deepEqual(plan, {
     group: A,
+    to: A,
+    private: false,
     mid: 'mai-1',
     time: NOW_S,
     text: '@321 ok',
