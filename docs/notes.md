@@ -12,7 +12,8 @@ Facts the adapter depends on, read from the pinned sources (MaiBot `03347c9`, Ba
 | Participation | `ChatBot.message_process` passes every group message to the planner. Nothing checks for mentions | Forwards every allowlisted group message, mentioned or not |
 | Send route | `PlatformIOManager` builds a send driver for each `platform:account` entry in `bot.platforms` | Works only if the operator adds `whatsapp:<bot jid>` to `bot.platforms` |
 | Send result | `send_message` returns true once the frame is written to the socket | Treats that as written, not delivered |
-| Message id echo | `echo_message_process` replaces the stored message id with `content.actual_id` | Sends the echo only after WhatsApp returns an id, using the same key format as inbound quotes |
+| Message id echo | `echo_message_process` replaces the stored message id with `content.actual_id`, in the database only. The planner's live history keeps MaiBot's id | Sends no echo. Inbound quotes of the bot's own messages carry MaiBot's id, found through the outbound reservation |
+| Private chats | Inbound: no `group_info`. Outbound: no `group_info`, target in `receiver_info.user_info.user_id`, from `additional_config.platform_io_target_user_id` (`to_maim_message`) | Keys a DM by the sender's canonical id and sends to the jid the person last wrote from. Core gate covers the real send path |
 | Group replies | `receiver_info.group_info` is the group, and `time` is when the message was created | Rejects a reply whose `receiver_info` names a different group, or whose `time` is missing, in the future or stale |
 
 One bot account per adapter process. MaiBot's outbound frames can omit the account id, so the adapter cannot tell two accounts apart.

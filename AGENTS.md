@@ -17,6 +17,23 @@ MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W 2>/dev/null || pwd):/work" -v mw
 
 Build the image first if it is missing: `docker build -f Dockerfile.test -t maibot-wa-test .`
 
+## Change pipeline (adapter code)
+
+Run every step in order. Do not skip the reviews.
+
+1. Reproduce the bug or describe the new behavior in a failing test (`test/*.test.ts`; MaiBot-facing shapes also go in `test/core/`).
+2. Change `src/`.
+3. Run the Node check (command above). It must pass.
+4. Run the core gate and the Python lint (commands in `README.md`, "More checks").
+5. Adversarial review with Codex, read-only, reports saved to `logs/reviews/<name>.md`:
+   - `gpt-6-luna` at `model_reasoning_effort=xhigh`, one run per changed `src/` file.
+   - `gpt-6.1-sol` at `medium`, one run per angle: privacy and security, protocol against MaiBot source, tests.
+   - Command shape: `codex exec --approve-for-me --skip-git-repo-check --ephemeral -m <model> -c model_reasoning_effort=<effort> -C . --add-dir <maibot src copy> -o logs/reviews/<name>.md - < prompt.md`. The prompt forbids edits, network and test runs, and asks for severity, file:line, a failing scenario and a fix.
+   - Copy MaiBot's source out of the core image for the reviewers: `docker cp $(docker create maibot-wa-core):/opt/MaiBot/src <dir>`.
+6. Check each finding against the code. Fix the real ones with a test, then repeat steps 3 and 4.
+7. Commit (small, Conventional Commits).
+8. Deploy: `deploy/wa.sh build adapter`, then `deploy/wa.sh restart`. This is a dev pilot, so restarts need no extra OK. Then `deploy/wa.sh logs adapter 20` must show `whatsapp-open`.
+
 ## Rules
 
 - Tests never touch the network: `test/guard.ts` blocks anything that is not loopback. Keep it that way.

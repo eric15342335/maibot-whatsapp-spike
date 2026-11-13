@@ -45,6 +45,7 @@ LLM_MODEL=deepseek-v4-flash-0731-w8a8
 LLM_REASONING_EFFORT=max
 BOT_NICKNAME=大肥鱼
 BOT_MAX_CONTEXT=200
+WA_PRIVATE_CHATS=1
 EOF
     chmod 600 "$f"
     local p="$f"; command -v cygpath >/dev/null && p=$(cygpath -m "$f")

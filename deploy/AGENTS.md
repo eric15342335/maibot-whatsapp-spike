@@ -31,7 +31,7 @@ Everything goes through `deploy/wa.sh`. Run `deploy/wa.sh help` for the command 
 | MaiBot WebUI | http://127.0.0.1:18001 |
 | LLM | on the host; containers reach it at `host.docker.internal` |
 
-Secrets file keys: `WA_BOT_JID`, `WA_GROUPS` (comma-separated), `MAIBOT_URL` (set by `configure`), `MAIBOT_TOKEN`, `WA_LIVE_ACK`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_REASONING_EFFORT` (`none` drops the parameter), `BOT_NICKNAME`, `BOT_MAX_CONTEXT` (group history messages the planner sees, default 200).
+Secrets file keys: `WA_BOT_JID`, `WA_GROUPS` (comma-separated), `MAIBOT_URL` (set by `configure`), `MAIBOT_TOKEN`, `WA_LIVE_ACK`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_REASONING_EFFORT` (`none` drops the parameter), `BOT_NICKNAME`, `BOT_MAX_CONTEXT` (chat history messages the planner sees, default 200), `WA_PRIVATE_CHATS` (`1` lets anyone DM the bot and get replies; the bot can only reply to people who messaged it first).
 
 ## Reading logs
 
@@ -50,8 +50,14 @@ Adapter log lines are JSON. Events that matter:
 
 MaiBot logs are Chinese. `检测到新的@消息` means it saw a mention, `工具=wait` means it chose not to reply yet, and `Traceback` or `错误` means an error.
 
+## Tuning evidence (2026-11-13)
+
+- Planner latency is about 17.5 s per 1k output tokens, and prompt size barely matters (fit over 58 calls, prompts 2.9k to 9.1k tokens). That is why `BOT_MAX_CONTEXT` went from 50 to 200: 50 messages covered only about 11 minutes of a busy group.
+- `max_tokens` counts reasoning. At 8192, the utils task (person fact writeback) hit the limit on 9 of 47 calls. Limits now: replyer and learner 16384, planner and utils 32768 (`deploy/configure_maibot.py`).
+
 ## Known gotchas
 
 - `host.docker.internal` must not be added with `extra_hosts: host-gateway` on Docker Desktop: that adds an IPv6 entry the LLM client tries first and fails.
 - Building MaiBot from a Windows git checkout needs `core.autocrlf=false`, or its entrypoint fails with "no such file or directory". `wa.sh build` handles this.
+- `未找到要回复的目标消息` in MaiBot's WebUI means the model called `reply` with a msg_id that is not in its context (for example `待定`, `last`, or a mis-copied alias). The prompt shows the right id; the model usually gets it on the next round. This is the model, not the adapter. If the id looks like `wa1|...`, it is an adapter bug.
 - The adapter does not restart by itself. That is deliberate: a logged-out session should stay down until someone looks.

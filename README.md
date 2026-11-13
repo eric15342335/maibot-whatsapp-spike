@@ -1,6 +1,6 @@
 # MaiBot WhatsApp group adapter
 
-Bridges allowlisted WhatsApp groups (through Baileys) to MaiBot's maim gateway. It carries text, mentions and quotes.
+Bridges allowlisted WhatsApp groups, and private chats when `WA_PRIVATE_CHATS=1`, to MaiBot's maim gateway through Baileys. It carries text, mentions and quotes.
 
 **Status: pilot candidate, not production-ready.** Every test so far ran offline. No WhatsApp session has been opened. See [Limitations](#limitations).
 
@@ -12,7 +12,7 @@ Bridges allowlisted WhatsApp groups (through Baileys) to MaiBot's maim gateway. 
    docker build -f Dockerfile.test -t maibot-wa-test .
    ```
 
-2. Run the Node checks (format, lint, types, unused code, 66 tests):
+2. Run the Node checks (format, lint, types, unused code, 81 tests):
 
    ```bash
    docker run --rm -v "$PWD:/work" -v mwa-node-modules:/work/node_modules maibot-wa-test sh -c 'bun install --frozen-lockfile && bun run check'
@@ -114,20 +114,20 @@ Exit code `2` means `--live` was missing. Exit code `78` means bad config or no 
 ## Data on disk
 
 - `WA_AUTH_DIR` holds the Baileys session keys. Treat them like a password.
-- `WA_STATE_DIR/state.json` holds identity pairs, group member ids, dedupe keys (kept 2 days, up to 20000) and outbound reservations (kept 7 days, up to 5000). It holds no message text.
-- Logs go to stderr as JSON: event names, group ids and counts. Message text and tokens are not logged.
+- `WA_STATE_DIR/state.json` holds identity pairs, group member ids, dedupe keys (kept 2 days, up to 20000), outbound reservations (kept 7 days, up to 5000) and, for private chats, the jid each person last wrote from (up to 5000). It holds no message text.
+- Logs go to stderr as JSON: event names, group ids and counts. Message text, tokens and the ids of people in private chats are not logged.
 
 ## Delivery
 
 Both directions deliver each message at most once.
 
 - **Inbound:** the dedupe key is saved before the frame goes to MaiBot. If the process crashes or MaiBot is down between those two steps, that message is lost.
-- **Outbound:** a reservation is saved before the send. A timeout or unclear result is marked `uncertain` and not retried. The adapter tells MaiBot the WhatsApp message id only after WhatsApp returns one.
+- **Outbound:** a reservation is saved before the send. A timeout or unclear result is marked `uncertain` and not retried. The adapter does not send MaiBot a message id echo: MaiBot would rename the message only in its database, and the planner could then not find the ids that quotes carry. When someone quotes the bot, the adapter passes MaiBot's own id for that message.
 
 ## Limitations
 
 - The Baileys session code (`src/live.ts`) has run only against fakes.
-- Media, reactions, edits, view-once and disappearing messages are dropped. Private chats are ignored.
+- Media, reactions, edits, view-once and disappearing messages are dropped. Private chats are off unless `WA_PRIVATE_CHATS=1`. With it on, anyone can DM the bot, and the bot replies only to people who messaged it first (it remembers up to 5000). Status, broadcast and channel messages are always dropped.
 - The quote cache is in memory. After a restart, replies to older messages go out without the quote.
 - Rate-limit state is in memory and resets on restart.
 - The reconnect counter resets after each verified connection. A link that verifies and then keeps dropping is slowed only by the backoff.
