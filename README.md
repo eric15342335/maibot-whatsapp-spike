@@ -12,7 +12,7 @@ Bridges allowlisted WhatsApp groups, and private chats when `WA_PRIVATE_CHATS=1`
    docker build -f Dockerfile.test -t maibot-wa-test .
    ```
 
-2. Run the Node checks (format, lint, types, unused code, 110 tests):
+2. Run the Node checks (format, lint, types, unused code, 119 tests):
 
    ```bash
    docker run --rm -v "$PWD:/work" -v mwa-node-modules:/work/node_modules maibot-wa-test sh -c 'bun install --frozen-lockfile && bun run check'

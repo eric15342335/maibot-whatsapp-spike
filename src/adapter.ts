@@ -15,6 +15,7 @@ import {
   parseOutbound,
   readText,
   isStale,
+  type SendPlan,
 } from './translate.ts'
 
 const QUEUE_MAX = 100
@@ -23,6 +24,8 @@ const QUOTE_MAX = 500
 const NAME_TTL_MS = 600_000
 const METADATA_TIMEOUT_MS = 5000
 const META_TTL_MS = 1_800_000
+// How long after a send timeout the adapter still watches the send promise for a late result.
+const LATE_WATCH_MS = 600_000
 
 export type Log = (event: string, fields?: Record<string, string | number | boolean>) => void
 
@@ -445,16 +448,41 @@ export class Adapter {
       return
     }
     const plan = parsed.value
-    if (this.#killed()) return reject('kill-switch')
-    // Groups need membership confirmed on this connection. Private replies need only the verified identity.
-    if (plan.private ? !this.whatsappVerified : !this.sendsEnabled.has(plan.group)) return reject('sends-disabled')
-    if (this.pausedUntil > this.#now()) return reject('account-restricted')
+    const why = this.#blocked(plan)
+    if (why) return reject(why)
     const quoted = plan.quoteKey ? this.#quotes.get(plan.quoteKey) : undefined // unknown or expired quote: send as plain text
 
     const rkey = `${plan.group}|${plan.mid}`
     if (store.outbound(rkey)) return reject('duplicate')
+    return this.#transmit(plan, rkey, quoted, chatQueueKey(raw), false)
+  }
+
+  /** Why a planned send may not go out now, or undefined. Shared by the first attempt and the late retry. */
+  #blocked(plan: SendPlan): string | undefined {
+    if (this.#killed()) return 'kill-switch'
+    // Groups need membership confirmed on this connection. Private replies need only the verified identity.
+    if (plan.private ? !this.whatsappVerified : !this.sendsEnabled.has(plan.group)) return 'sends-disabled'
+    if (this.pausedUntil > this.#now()) return 'account-restricted'
+    return undefined
+  }
+
+  /**
+   * Pace and send one planned message. `retry` marks the single late retry: its refusals log send-retry-skipped
+   * instead of reject, and a timeout on it is never watched, so a frame is retried at most once.
+   */
+  async #transmit(
+    plan: SendPlan,
+    rkey: string,
+    quoted: WAMessage | undefined,
+    qkey: string,
+    retry: boolean,
+  ): Promise<void> {
+    const { store } = this.#o
+    const reject = (reason: string) => {
+      this.#log(retry ? 'send-retry-skipped' : 'reject', { reason })
+    }
     if (!this.#takeRateSlot()) {
-      this.dropped.rate++
+      if (!retry) this.dropped.rate++
       return reject('rate-cap')
     }
     // Reserve the rate slot and the send time in one step, before any await, so another chat cannot take the same one.
@@ -463,35 +491,119 @@ export class Adapter {
     this.#recentSends.push(start)
     const wait = start - this.#now()
     if (wait > 0) await (this.#o.sleep ?? (ms => new Promise(r => setTimeout(r, ms))))(wait)
-    if (this.#killed()) return reject('kill-switch') // the operator may have pulled it during the wait
+    const why = this.#blocked(plan) // the operator may have pulled the switch during the wait
+    if (why) return reject(why)
     if (isStale(plan.time, this.#now() / 1000, this.#o.maxAgeSec)) return reject('stale') // a long wait can age it out
-    if (this.pausedUntil > this.#now()) return reject('account-restricted')
     const wa = this.#wa
     if (!wa) return reject('whatsapp-down')
 
     // Save the reservation before sending. If the send times out we cannot tell whether it posted, so this id is not sent again.
-    store.setOutbound(rkey, 'reserved')
+    store.setOutbound(rkey, 'reserved', undefined, retry ? true : undefined)
     store.save()
     const where = plan.private ? 'private' : plan.group // logs never carry a person's id
     const content = { text: plan.text, ...(plan.mentions.length ? { mentions: plan.mentions } : {}) }
+    const sending = wa.sendMessage(plan.to, content, quoted ? { quoted } : {})
     let result: WAMessage | undefined
     try {
-      result = await withTimeout(wa.sendMessage(plan.to, content, quoted ? { quoted } : {}), this.#o.sendTimeoutMs)
+      result = await withTimeout(sending, this.#o.sendTimeoutMs)
     } catch (e) {
-      return this.#uncertain(rkey, where, errMessage(e))
+      this.#uncertain(rkey, where, errMessage(e))
+      if (!retry && e instanceof SendTimeout) this.#watchLate(sending, plan, rkey, quoted, qkey)
+      return
     }
+    if (!this.#recordSent(plan, rkey, result)) return this.#uncertain(rkey, where, 'no-confirmed-id')
+    this.#log('sent', {
+      group: where,
+      mentions: plan.mentions.length,
+      quoted: !!quoted,
+      ...(retry ? { retry: true } : {}),
+    })
+  }
+
+  /** Record a confirmed send: store state, quote cache and own-message cache. False when WhatsApp gave no usable id. */
+  #recordSent(plan: SendPlan, rkey: string, result: WAMessage | undefined): boolean {
     const rid = result?.key?.id
-    if (!result || !rid || normJid(result.key.remoteJid) !== normJid(plan.to) || !STANZA_ID.test(rid)) {
-      return this.#uncertain(rkey, where, 'no-confirmed-id')
-    }
+    if (!result || !rid || normJid(result.key.remoteJid) !== normJid(plan.to) || !STANZA_ID.test(rid)) return false
     const actual = this.#key(plan.group, this.#o.account, rid)
-    store.setOutbound(rkey, 'sent', actual)
-    store.save()
+    this.#o.store.setOutbound(rkey, 'sent', actual)
+    this.#o.store.save()
     this.#quotes.set(actual, result)
     if (result.message) this.#own.set(`${result.key.remoteJid}|${rid}`, result.message)
     // No message_id_echo: MaiBot would rename the message in its database but not in the planner's live history,
     // and quotes would then point at an id the planner cannot find. Inbound quotes map back to plan.mid instead.
-    this.#log('sent', { group: where, mentions: plan.mentions.length, quoted: !!quoted })
+    return true
+  }
+
+  /**
+   * After a send timeout, keep watching the original promise for a bounded time. A late result settles the record:
+   * resolved means WhatsApp posted it (record it, never retry), rejected means it did not (retry once). The watcher
+   * exists only in memory, so after a restart an uncertain record is never retried. It ignores results that arrive
+   * after the bound, and it never acts unless the record is still uncertain.
+   */
+  #watchLate(
+    sending: Promise<WAMessage | undefined>,
+    plan: SendPlan,
+    rkey: string,
+    quoted: WAMessage | undefined,
+    qkey: string,
+  ): void {
+    const where = plan.private ? 'private' : plan.group
+    let open = true
+    const timer = setTimeout(() => {
+      open = false
+    }, LATE_WATCH_MS)
+    timer.unref()
+    const live = () => open && this.#o.store.outbound(rkey)?.status === 'uncertain'
+    const settle = async (): Promise<void> => {
+      let result: WAMessage | undefined
+      try {
+        result = await sending
+      } catch (e) {
+        clearTimeout(timer)
+        if (!live()) return
+        this.#o.store.setOutbound(rkey, 'failed')
+        this.#o.store.save()
+        this.#log('send-failed-late', { group: where, reason: errMessage(e) })
+        this.#retryLate(plan, rkey, quoted, qkey)
+        return
+      }
+      clearTimeout(timer)
+      if (!live()) return
+      if (!this.#recordSent(plan, rkey, result)) {
+        this.#log('send-uncertain', { group: where, reason: 'late-no-confirmed-id' })
+        return
+      }
+      this.#log('sent-late', { group: where, mentions: plan.mentions.length, quoted: !!quoted })
+    }
+    settle().catch(e => this.#log('error', { message: errMessage(e) }))
+  }
+
+  /**
+   * The one retry of a send that failed after its timeout. It joins the tail of the same chat queue, so it
+   * waits for that chat's other jobs (it may land after newer replies) and cannot delay other chats, and it goes
+   * through the same pacing and rate cap. It runs on whatever socket is attached when its turn comes: the failed
+   * send never posted, so a reconnected socket is as good as the old one. With no socket attached (closed or
+   * stopped) nothing is retried.
+   */
+  #retryLate(plan: SendPlan, rkey: string, quoted: WAMessage | undefined, qkey: string): void {
+    const { store } = this.#o
+    const skip = (reason: string) => this.#log('send-retry-skipped', { reason })
+    const check = (): string | undefined => {
+      const o = store.outbound(rkey)
+      if (o?.status !== 'failed' || o.retried) return 'not-failed'
+      if (!this.#wa) return 'whatsapp-down'
+      if (isStale(plan.time, this.#now() / 1000, this.#o.maxAgeSec)) return 'stale'
+      return this.#blocked(plan)
+    }
+    const why = check()
+    if (why) return skip(why)
+    const queued = this.#outQ.push(qkey, async () => {
+      const again = check() // the world may have changed while the job waited in the queue
+      if (again) return skip(again)
+      this.#log('send-retry', { group: plan.private ? 'private' : plan.group })
+      await this.#transmit(plan, rkey, quoted, qkey, true)
+    })
+    if (!queued) skip('queue-full')
   }
 
   #takeRateSlot(): boolean {
@@ -522,8 +634,14 @@ function chatQueueKey(raw: unknown): string {
   return ''
 }
 
+class SendTimeout extends Error {
+  constructor() {
+    super('send timeout')
+  }
+}
+
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   const { promise, reject } = Promise.withResolvers<never>()
-  const timer = setTimeout(() => reject(new Error('send timeout')), ms)
+  const timer = setTimeout(() => reject(new SendTimeout()), ms)
   return Promise.race([p, promise]).finally(() => clearTimeout(timer))
 }

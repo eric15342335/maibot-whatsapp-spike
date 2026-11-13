@@ -47,7 +47,11 @@ Adapter log lines are JSON. Events that matter:
 | `whatsapp-open` | connected; `groups` = allowlisted groups the bot is in |
 | `inbound` / `sent` | message to MaiBot / reply posted |
 | `drop`, `reject` | message ignored or reply refused; `reason` says why |
-| `send-uncertain` | WhatsApp did not confirm a send; it is not retried |
+| `send-uncertain` | WhatsApp did not confirm a send. `reason=send timeout` may still resolve into `sent-late` or `send-failed-late`; other reasons are final and never retried |
+| `sent-late` | a send that had timed out was confirmed later; the real id is recorded and it is not retried |
+| `send-failed-late` | a send that had timed out failed later, so it was not posted; `reason` is the error. One retry follows if allowed |
+| `send-retry` | the single retry of a `send-failed-late` frame starts (`group`). It then logs `sent` with `retry=true`, or `send-uncertain` |
+| `send-retry-skipped` | no retry: `reason` is `stale`, `kill-switch`, `whatsapp-down`, `sends-disabled`, `account-restricted`, `rate-cap`, `queue-full` or `not-failed` |
 | `maibot-close`, `maibot-error` | link to MaiBot dropped; the adapter reconnects |
 | `whatsapp-reconnect` | link dropped, retrying |
 | `stopping` | process exiting; `reason` says why (`logged-out` means pair again) |
