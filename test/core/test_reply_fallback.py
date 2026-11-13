@@ -20,7 +20,11 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class Reached(Exception):
-    """Raised when the reply tool gets past target lookup, so the test needs no replyer or LLM."""
+    """Raised where the reply tool starts its extensions, after target lookup. Carries the id it would reply to."""
+
+    def __init__(self, reply_message_id: str) -> None:
+        super().__init__(reply_message_id)
+        self.reply_message_id = reply_message_id
 
 
 def inbound_messages() -> list[SessionMessage]:
@@ -49,58 +53,76 @@ def backed(message: SessionMessage, source_kind: str = "user") -> SessionBackedM
 
 
 class FakeRuntime:
-    """Only what the reply tool touches before generation. session_id marks the point after target lookup."""
+    """Only what the reply tool touches before it starts reply extensions."""
 
     log_prefix = "[test]"
+    session_id = "s1"
+    chat_stream = SimpleNamespace(platform="whatsapp", is_group_session=True, group_id="g", user_id="u")
 
-    def __init__(self, history: list[Any]) -> None:
+    def __init__(self, history: list[Any], focus: bool = False) -> None:
         self._chat_history = history
+        self._focus_group = object() if focus else None
         self.find_source_message_by_id = MethodType(MaisakaHeartFlowChatting.find_source_message_by_id, self)
 
-    @property
-    def session_id(self) -> str:
-        raise Reached
+
+def stop_at_extensions(*_: Any, reply_message_id: str, **__: Any) -> None:
+    raise Reached(reply_message_id)
 
 
-def tool_ctx(history: list[Any]) -> Any:
-    return SimpleNamespace(
-        runtime=FakeRuntime(history),
-        build_failure_result=lambda tool, msg: SimpleNamespace(success=False, error=msg),
-    )
+@pytest.fixture(autouse=True)
+def no_extensions(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(reply, "get_reply_extensions", lambda _context: {})
+    monkeypatch.setattr(reply, "ReplyExtensionExecution", stop_at_extensions)
 
 
 def unused(_: dict[str, Any]) -> Any:
     raise AssertionError("attachments are not resolved before target lookup")
 
 
-async def run(history: list[Any], msg_id: str) -> Any:
+async def run(runtime: FakeRuntime, msg_id: str) -> Any:
+    ctx: Any = SimpleNamespace(
+        runtime=runtime, build_failure_result=lambda tool, msg: SimpleNamespace(success=False, error=msg)
+    )
     args = {"msg_id": msg_id, "reply_reference": "test"}
     return await reply._execute_reply(  # pylint: disable=protected-access
-        tool_ctx(history), args, call_id="c1", bot_user_id="900@s.whatsapp.net", start_attachment_resolution=unused
+        ctx, args, call_id="c1", bot_user_id="900@s.whatsapp.net", start_attachment_resolution=unused
     )
 
 
-def test_resolve_target_prefers_the_named_message_then_the_newest_user_message() -> None:
+async def target_of(runtime: FakeRuntime, msg_id: str) -> str:
+    with pytest.raises(Reached) as reached:
+        await run(runtime, msg_id)
+    return reached.value.reply_message_id
+
+
+@pytest.mark.asyncio
+async def test_a_known_msg_id_is_used_as_given() -> None:
     first, second, *_ = inbound_messages()
-    history = [backed(first), backed(second), backed(second, source_kind="guided_reply")]
-    # Added by the patch. mypy reads the unpatched MaiBot, which lacks it.
-    resolve = reply._resolve_reply_target  # type: ignore[attr-defined]  # pylint: disable=protected-access,no-member
-    runtime = FakeRuntime(history)
-    assert resolve(runtime, first.message_id) is first
-    for bad in ("m4jqqga", "待定", "last", ""):
-        assert resolve(runtime, bad) is second, bad
-    assert resolve(FakeRuntime([backed(first, source_kind="guided_reply")]), "m4jqqga") is None
+    assert await target_of(FakeRuntime([backed(first), backed(second)]), first.message_id) == first.message_id
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("msg_id", ["m4jqqga", "待定", "last", ""])
-async def test_unknown_msg_id_reaches_generation_instead_of_failing(msg_id: str) -> None:
-    first = inbound_messages()[0]
-    with pytest.raises(Reached):
-        await run([backed(first)], msg_id)
+async def test_unknown_msg_id_replies_to_the_newest_user_message(msg_id: str) -> None:
+    first, second, *_ = inbound_messages()
+    history = [backed(first), backed(second), backed(first, source_kind="guided_reply")]
+    assert await target_of(FakeRuntime(history), msg_id) == second.message_id
 
 
 @pytest.mark.asyncio
-async def test_no_user_message_still_fails_with_the_original_errors() -> None:
-    assert (await run([], "m4jqqga")).error == "未找到要回复的目标消息，msg_id=m4jqqga"  # noqa: RUF001
-    assert (await run([], "")).error == "reply 工具需要提供有效的 `msg_id` 参数。"
+async def test_notifications_are_never_the_fallback_target() -> None:
+    first, second, *_ = inbound_messages()
+    second.is_notify = True
+    assert await target_of(FakeRuntime([backed(first), backed(second)]), "m4jqqga") == first.message_id
+
+
+@pytest.mark.asyncio
+async def test_original_errors_when_there_is_nothing_to_fall_back_to() -> None:
+    first = inbound_messages()[0]
+    assert (await run(FakeRuntime([]), "m4jqqga")).error == "未找到要回复的目标消息，msg_id=m4jqqga"  # noqa: RUF001
+    assert (await run(FakeRuntime([]), "")).error == "reply 工具需要提供有效的 `msg_id` 参数。"
+    bot_only = FakeRuntime([backed(first, source_kind="guided_reply")])
+    assert (await run(bot_only, "m4jqqga")).error.startswith("未找到要回复的目标消息")
+    # Focus mode: an id from another chat must not become a reply here.
+    focus = FakeRuntime([backed(first)], focus=True)
+    assert (await run(focus, "m4jqqga")).error.startswith("未找到要回复的目标消息")

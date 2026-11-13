@@ -70,3 +70,11 @@ Seven read-only Codex runs: `gpt-6-luna` at xhigh on adapter.ts, translate.ts, s
 | --- | --- |
 | Legacy reservations should return MaiBot's id | MaiBot restarted after the fix and reloaded its history from the database, which holds the WhatsApp ids the old echo wrote. The WhatsApp key is correct for those messages, and they age out in 7 days |
 | No test drives MaiBot's planner history lookup | That needs the whole Maisaka runtime. The live DM test showed the id round trip working |
+
+## Review 2026-11-13: MaiBot reply fallback patch
+
+`gpt-6-luna` at xhigh and `gpt-6.1-sol` at medium reviewed `deploy/maibot_patches.py` (reports `logs/reviews/patch-*.md`). Fixed:
+
+1. The fallback could pick a notification. It now skips `is_notify` messages, as the planner does.
+2. In Focus mode one planner sees several chats, so an id from another chat could become a reply in this one. The fallback is off in Focus mode (`focus_mode` is false in this deployment).
+3. The tests stopped right after the lookup, so they did not prove the new id was used. They now read the id the reply extensions receive.

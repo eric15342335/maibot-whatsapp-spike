@@ -7,7 +7,7 @@ Patch 1, reply fallback: the planner model sometimes calls `reply` with a msg_id
 (made-up aliases such as `m4jqqga`, or `待定`, `last`, or nothing). MaiBot then fails the call with
 "未找到要回复的目标消息" and the reply is lost or delayed. With this patch the reply goes to the newest user
 message in the chat instead. In a private chat that is always the right message. In a group it may quote the wrong
-one, but the text still goes out.
+one, but the text still goes out. Focus mode keeps the original failure, and notifications are never targets.
 """
 
 # ruff: noqa: RUF001  The blocks below match MaiBot's own Chinese punctuation exactly.
@@ -60,17 +60,24 @@ LOOKUP_NEW = f"""    if target_message is None:
 HELPER_ANCHOR = "async def handle_tool(\n"
 
 HELPER = f'''def _resolve_reply_target(runtime: Any, target_message_id: str) -> Optional[SessionMessage]:
-    """{MARKER}. The message with this id, else the newest user message in the chat, else None."""
+    """{MARKER}. The message with this id, else the newest user message in the chat, else None.
+
+    No fallback in Focus mode: there one planner sees several chats, and an id from another chat must not turn into
+    a reply in this one. Notifications are skipped, as the planner itself skips them as reply targets.
+    """
 
     if target_message_id:
         found = runtime.find_source_message_by_id(target_message_id)
         if found is not None:
             return found
+    if getattr(runtime, "_focus_group", None) is not None:
+        return None
     for history_message in reversed(runtime._chat_history):
         if (
             isinstance(history_message, SessionBackedMessage)
             and history_message.source_kind == "user"
             and history_message.message_id
+            and not history_message.original_message.is_notify
         ):
             return history_message.original_message
     return None
