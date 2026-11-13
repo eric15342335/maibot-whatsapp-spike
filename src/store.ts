@@ -1,0 +1,183 @@
+// Durable state: identity mapping, group members, dedupe keys and outbound reservations.
+// Message text is not stored here. Each save writes a temp file, fsyncs it and renames it over state.json (mode 0600).
+import { closeSync, fsyncSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { LID_JID, PN_JID } from './config.ts'
+import type { Directory } from './translate.ts'
+
+export type OutboundStatus = 'reserved' | 'sent' | 'uncertain'
+type Outbound = { status: OutboundStatus; actual?: string; at: number }
+
+type State = {
+  v: 1
+  account: string
+  canon: Record<string, string> // jid -> stable canonical id (first assignment wins)
+  pairs: Record<string, string> // lid -> pn (verified only)
+  members: Record<string, Record<string, string>> // group -> canonical -> raw jid in group addressing mode
+  seen: Record<string, number> // message key -> first seen ms
+  outbound: Record<string, Outbound> // "<group>|<mai message id>" -> reservation
+}
+
+const SEEN_TTL_MS = 2 * 24 * 3600 * 1000
+const OUTBOUND_TTL_MS = 7 * 24 * 3600 * 1000
+const MAX_SEEN = 20000
+const MAX_OUTBOUND = 5000
+
+export class Store implements Directory {
+  readonly file: string | null
+  private s: State
+  private now: () => number
+  conflicts = 0
+
+  constructor(dir: string | null, account: string, opts: { now?: () => number; selfLid?: string } = {}) {
+    this.file = dir ? join(dir, 'state.json') : null
+    this.now = opts.now ?? Date.now
+    this.s = { v: 1, account, canon: {}, pairs: {}, members: {}, seen: {}, outbound: {} }
+    if (this.file) {
+      let text: string | null = null
+      try {
+        text = readFileSync(this.file, 'utf8')
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
+      }
+      if (text !== null) {
+        const loaded = JSON.parse(text) as State
+        if (loaded.v !== 1) throw new Error('state.json: unsupported version')
+        // Identity decisions belong to one WhatsApp account. Refuse a file written for another.
+        if (loaded.account !== account) throw new Error('state.json belongs to a different account; move it aside')
+        this.s = loaded
+      }
+    }
+    this.s.canon[account] = account
+    if (opts.selfLid) this.link(opts.selfLid, account)
+  }
+
+  // identity
+  private partner(jid: string): string | undefined {
+    if (LID_JID.test(jid)) return this.s.pairs[jid]
+    for (const [lid, pn] of Object.entries(this.s.pairs)) if (pn === jid) return lid
+    return undefined
+  }
+
+  /** Stable id for a user JID. The first answer sticks: the PN when a verified pair is already known, else the JID itself. */
+  canonical(jid: string): string {
+    const known = this.s.canon[jid]
+    if (known) return known
+    const p = this.partner(jid)
+    const c = (p && this.s.canon[p]) || (p && PN_JID.test(p) ? p : jid)
+    this.s.canon[jid] = c
+    if (p && !this.s.canon[p]) this.s.canon[p] = c
+    return c
+  }
+
+  /** Record a verified LID and PN pair from Baileys alt fields, lid-mapping.update or group metadata. Returns false on conflict. */
+  link(lid: string, pn: string): boolean {
+    if (!LID_JID.test(lid) || !PN_JID.test(pn)) return false
+    const oldPn = this.s.pairs[lid]
+    const oldLid = this.partner(pn)
+    if ((oldPn && oldPn !== pn) || (oldLid && oldLid !== lid)) {
+      this.conflicts++
+      return false
+    }
+    const cl = this.s.canon[lid],
+      cp = this.s.canon[pn]
+    if (cl && cp && cl !== cp) {
+      this.conflicts++
+      return false
+    } // both ids already in use as separate people; merging would rewrite history
+    this.s.pairs[lid] = pn
+    if (cl && !cp) this.s.canon[pn] = cl
+    if (cp && !cl) this.s.canon[lid] = cp
+    return true
+  }
+
+  pairOf(lid: string): string | undefined {
+    return this.s.pairs[lid]
+  }
+
+  isSelf(jid: string): boolean {
+    return this.canonical(jid) === this.s.account
+  }
+
+  // members
+  addMember(group: string, raw: string): string {
+    const c = this.canonical(raw)
+    ;(this.s.members[group] ??= {})[c] = raw
+    return c
+  }
+  /** Drop a group's members before reloading them from metadata, so people who left can no longer be mentioned. */
+  resetMembers(group: string): void {
+    delete this.s.members[group]
+  }
+  memberJid(group: string, canonical: string): string | undefined {
+    return this.s.members[group]?.[canonical]
+  }
+
+  // dedupe
+  seen(key: string): boolean {
+    return key in this.s.seen
+  }
+  markSeen(key: string): void {
+    this.s.seen[key] = this.now()
+  }
+
+  // outbound reservations
+  outbound(key: string): Outbound | undefined {
+    return this.s.outbound[key]
+  }
+  setOutbound(key: string, status: OutboundStatus, actual?: string): void {
+    this.s.outbound[key] = { status, at: this.now(), ...(actual ? { actual } : {}) }
+  }
+  /** True if this adapter sent the message with this key and WhatsApp confirmed it. */
+  sentActual(actual: string): boolean {
+    for (const o of Object.values(this.s.outbound)) if (o.actual === actual) return true
+    return false
+  }
+
+  /** True if this adapter forwarded or sent the message with this key. */
+  knownMessage(key: string): boolean {
+    return this.seen(key) || this.sentActual(key)
+  }
+
+  save(): void {
+    const now = this.now()
+    prune(
+      this.s.seen,
+      v => now - v > SEEN_TTL_MS,
+      MAX_SEEN,
+      v => v,
+    )
+    prune(
+      this.s.outbound,
+      v => now - v.at > OUTBOUND_TTL_MS,
+      MAX_OUTBOUND,
+      v => v.at,
+    )
+    if (!this.file) return
+    const tmp = this.file + '.tmp'
+    const fd = openSync(tmp, 'w', 0o600)
+    try {
+      writeSync(fd, JSON.stringify(this.s))
+      fsyncSync(fd)
+    } finally {
+      closeSync(fd)
+    }
+    renameSync(tmp, this.file)
+    // Sync the directory too, so the rename itself survives a power cut. Windows cannot open a directory this way.
+    if (process.platform === 'win32') return
+    const dirFd = openSync(dirname(this.file), 'r')
+    try {
+      fsyncSync(dirFd)
+    } finally {
+      closeSync(dirFd)
+    }
+  }
+}
+
+function prune<T>(rec: Record<string, T>, expired: (v: T) => boolean, max: number, age: (v: T) => number): void {
+  for (const [k, v] of Object.entries(rec)) if (expired(v)) delete rec[k]
+  const keys = Object.keys(rec)
+  if (keys.length <= max) return
+  keys.sort((a, b) => age(rec[a]!) - age(rec[b]!))
+  for (const k of keys.slice(0, keys.length - max)) delete rec[k]
+}
