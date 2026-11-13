@@ -1,0 +1,53 @@
+# Design notes
+
+Facts the adapter depends on, read from the pinned sources (MaiBot `03347c9`, Baileys `81345be`), plus what the code reviews found.
+
+## MaiBot contracts
+
+| Topic | What MaiBot does | What the adapter does |
+| --- | --- | --- |
+| Gateway | Route `/maim/<32-hex bot id>/ws`. The host forwards to the worker over a Unix socket, passing only the `authorization`, `platform`, `x-apikey`, `x-platform` and `x-uuid` headers | Sends the raw token in `authorization` and `whatsapp` in `platform` |
+| Bad token | maim_message accepts the socket, then closes it with code 1008 | Treats 1008 as fatal |
+| Routing | `RouteKeyFactory.from_message_dict` uses a top-level `account_id` when present. Otherwise it falls back to `additional_config.platform_io_account_id` and logs a warning | Sends a top-level `account_id`. Group and user ids are strings |
+| Participation | `ChatBot.message_process` passes every group message to the planner. Nothing checks for mentions | Forwards every allowlisted group message, mentioned or not |
+| Send route | `PlatformIOManager` builds a send driver for each `platform:account` entry in `bot.platforms` | Works only if the operator adds `whatsapp:<bot jid>` to `bot.platforms` |
+| Send result | `send_message` returns true once the frame is written to the socket | Treats that as written, not delivered |
+| Message id echo | `echo_message_process` replaces the stored message id with `content.actual_id` | Sends the echo only after WhatsApp returns an id, using the same key format as inbound quotes |
+| Group replies | `receiver_info.group_info` is the group, and `time` is when the message was created | Rejects a reply whose `receiver_info` names a different group, or whose `time` is missing, in the future or stale |
+
+One bot account per adapter process. MaiBot's outbound frames can omit the account id, so the adapter cannot tell two accounts apart.
+
+## Baileys behaviour
+
+- `participantAlt` exists only at runtime and is lost when a message goes through protobuf. The store keeps verified LID and phone number pairs instead.
+- `connection.update` can carry `reachoutTimeLock { isActive, timeEnforcementEnds }`. The adapter pauses sends until it ends.
+- `getMessage` (used when a recipient asks for a resend) must look up by chat and message id together. Looking up by id alone could hand one group's message to another chat.
+
+## Code review log (2026-11-13)
+
+22 read-only reviews ran: 16 with gpt-6-luna at xhigh effort (one per file, plus the build) and 5 with gpt-6.1-sol at medium effort (security, protocol, durability, tests, operations). The raw outputs are in `logs/reviews/`, which git ignores.
+
+### Fixed
+
+1. **Resend lookup:** `getMessage` now looks up by chat and id, and returns nothing while the kill switch is on.
+2. **Auth directory:** `secureDir` used to chmod every entry in an existing directory, `$HOME` included. It now refuses unexpected entries and symlinks.
+3. **Kill switch:** checked again after the outbound pacing wait and after the inbound group name lookup.
+4. **Outbound checks:** `time` is required and cannot be in the future. `receiver_info` must name the same group. Staleness is checked again after the wait. A reachout time lock pauses sends.
+5. **Live session:** one pairing code per socket. An old socket is never attached. A metadata error during the group check restarts the socket instead of stopping the process. Listeners attach before the group check. The reconnect counter resets only after the check passes. Member lists are rebuilt from fresh metadata. Credential saves run in order and finish before shutdown. Shutdown waits at most 10 seconds.
+6. **MaiBot client:** write timeout and ping heartbeat.
+7. **Store:** the directory is fsynced after each rename. A newly learned LID and phone number pair is saved immediately.
+8. **Logs:** runs of 6 or more digits are masked in error text and Baileys messages.
+9. **Platform:** live mode is refused on Windows. A custom kill file name is allowed inside the state directory.
+10. **Tests and build:** the network guards also cover DNS resolvers, ESM named imports and UDP. The bridge subprocess runs under the guard. e2e uses a free port and a minimal environment. The core gate rejects tampered frames. Base images are pinned by digest. Python moved to `pyproject.toml` and `uv.lock` with hashes.
+
+### Not fixed, and why
+
+| Finding | Reason |
+| --- | --- |
+| 1008 arrives only after the socket is accepted | That is how maim_message works, and e2e confirms the adapter handles it |
+| Pruned `uncertain` reservations allow a resend | Pruning happens after 7 days. By then the frame's `time` is stale and the resend is rejected |
+| Pairing code printed to stderr | The code only links this adapter's session. Reading it does not give access to the account |
+| e2e uses an in-memory store, has no `fromMe` echo, and its fixture skips MaiBot core | The lifecycle, inbound and core gate tests cover these |
+| ws 8.22.1 instead of the plan's 8.18.3 | The user asked for current dependencies |
+| Stryker leaves out e2e | e2e needs the Python fixture |
+| Heartbeat test, readline timeout in the core bridge, `waitFor` timeout, apt package pins, LID-only lookup through Baileys' mapping store | Low value. Skipped at the user's request. The LID gap is listed under Limitations in the README |
