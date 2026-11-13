@@ -1,0 +1,15 @@
+node_modules/
+.stryker-tmp/
+logs/
+.env
+.env.*
+!.env.example
+# Live runtime data. Keep both outside the repo anyway.
+auth/
+state/
+__pycache__/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+# MaiBot code writes data/local_store.json into the working dir during the core gate.
+data/

@@ -1,0 +1,33 @@
+{
+  "name": "maibot-whatsapp-adapter",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p .",
+    "test": "node --test --test-concurrency=1 --import ./test/guard.ts test/*.test.ts",
+    "fmt": "oxfmt src test",
+    "fmt:check": "oxfmt --check src test",
+    "lint": "oxlint src test",
+    "knip": "knip",
+    "mutate": "stryker run",
+    "check": "bun run fmt:check && bun run lint && bun run typecheck && bun run knip && bun run test",
+    "start:live": "node src/main.ts --live"
+  },
+  "dependencies": {
+    "baileys": "7.0.0-rc14",
+    "ws": "8.22.1"
+  },
+  "devDependencies": {
+    "@stryker-mutator/core": "10.1.1",
+    "@stryker-mutator/tap-runner": "10.1.1",
+    "@types/node": "22.20.5",
+    "@types/ws": "8.18.2",
+    "knip": "6.44.1",
+    "oxfmt": "0.76.0",
+    "oxlint": "1.91.0",
+    "typescript": "7.0.2"
+  }
+}
