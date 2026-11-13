@@ -79,6 +79,10 @@ Seven read-only Codex runs: `gpt-6-luna` at xhigh on adapter.ts, translate.ts, s
 2. In Focus mode one planner sees several chats, so an id from another chat could become a reply in this one. The fallback is off in Focus mode (`focus_mode` is false in this deployment).
 3. The tests stopped right after the lookup, so they did not prove the new id was used. They now read the id the reply extensions receive.
 
+## Reply fallback: no quote in groups (fix 8)
+
+The fallback reply (unknown `msg_id`, sent to the newest user message) happened 13 times live. In a group that message can belong to someone else, so quoting it would credit the wrong person. `deploy/maibot_patches.py` now sets a local flag when the fallback fires in a group chat, and the reply tool skips `_resolve_reply_quote` and sends with `set_quote` false. Private chats keep the normal quote decision, and a valid `msg_id` in a group is untouched. No quote frequency setting changed. A later segment that sets `quote_previous` still quotes the bot's own earlier segment, which is not a wrong-person quote. `test/core/test_reply_fallback.py` checks what the send call receives for the three cases.
+
 ## Send rate cap (fix 6)
 
 `WA_SEND_MAX_PER_MIN` now accepts 1 to 60 (it was 1 to 30). The default stays 6. The live pilot env file sets `WA_SEND_MAX_PER_MIN=60` and `WA_SEND_MIN_INTERVAL_MS=1000`, which takes effect at the next adapter restart.
