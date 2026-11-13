@@ -19,6 +19,8 @@ Everything goes through `deploy/wa.sh`. Run `deploy/wa.sh help` for the command 
 | "Add the new group" | `wa.sh groups`, pick the id with the user, then `wa.sh add-group <id>` (LIVE) |
 | "Stop the bot now" | `wa.sh pause` (instant), or `wa.sh stop` |
 | "Change model / nickname / reasoning" | edit `LLM_*` or `BOT_NICKNAME` in the secrets file, then `wa.sh configure` |
+| "Add or edit a personality" | edit or add `deploy/personality_<name>.toml`, then `wa.sh configure`. It joins the WebUI profile library unselected; switch in WebUI > 人格. WebUI edits to it are lost on the next `configure` |
+| "Let someone use /clear" | add their id to `BOT_CLEAR_USERS` in the secrets file, then `wa.sh configure` |
 | Fresh machine | `init`, edit `WA_BOT_JID`, `build`, `configure`, `groups` (user enters the pairing code on the phone), `add-group`, `up` |
 
 ## Where things are
