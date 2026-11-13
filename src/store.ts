@@ -3,7 +3,7 @@
 import { closeSync, fsyncSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { LID_JID, PN_JID } from './config.ts'
-import type { Directory } from './translate.ts'
+import { isUserJid as isUser, type Directory } from './translate.ts'
 
 export type OutboundStatus = 'reserved' | 'sent' | 'uncertain'
 // byMid: MaiBot knows this message by its own id. Records written before that change were echoed, so MaiBot's
@@ -125,7 +125,10 @@ export class Store implements Directory {
     dms[canonical] = raw
   }
   dmJid(canonical: string): string | undefined {
-    return this.s.dms?.[canonical]
+    const dms = this.s.dms
+    // Own keys only, so a frame naming `toString` or `__proto__` cannot pick up an inherited value.
+    const raw = isUser(canonical) && dms && Object.hasOwn(dms, canonical) ? dms[canonical] : undefined
+    return isUser(raw) ? raw : undefined
   }
 
   // dedupe

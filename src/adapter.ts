@@ -55,8 +55,12 @@ export type AdapterOptions = Limits & {
   privateChats?: boolean
 }
 
-/** Error text for logs: long digit runs (phone numbers, ids) masked, length capped. */
-export const redact = (s: string): string => s.replace(/\d{6,}/g, '#').slice(0, 200)
+/** Error text for logs: WhatsApp ids of any length and long digit runs (phone numbers) masked, length capped. */
+export const redact = (s: string): string =>
+  s
+    .replace(/[\d:.-]+@[a-z.]+/gi, '#@')
+    .replace(/\d{6,}/g, '#')
+    .slice(0, 200)
 const errMessage = (e: unknown) => redact(e instanceof Error ? e.message : String(e))
 
 /** Runs jobs one at a time. When `max` jobs are waiting, new jobs are dropped. */
@@ -114,6 +118,8 @@ class ExpiringCache<V> {
 
 export class Adapter {
   readonly sendsEnabled = new Set<string>()
+  /** True once this connection's identity is verified. Private replies need only this, not group membership. */
+  whatsappVerified = false
   /** Epoch ms until which WhatsApp restricts this account (reachout time lock). No sends before then. */
   pausedUntil = 0
   readonly dropped = { queue: 0, stale: 0, maiDown: 0, rate: 0, private: 0, otherChat: 0 }
@@ -316,8 +322,8 @@ export class Adapter {
     }
     const plan = parsed.value
     if (this.#killed()) return reject('kill-switch')
-    // Groups need membership confirmed on this connection. Private replies need any verified connection.
-    if (plan.private ? !this.sendsEnabled.size : !this.sendsEnabled.has(plan.group)) return reject('sends-disabled')
+    // Groups need membership confirmed on this connection. Private replies need only the verified identity.
+    if (plan.private ? !this.whatsappVerified : !this.sendsEnabled.has(plan.group)) return reject('sends-disabled')
     if (this.pausedUntil > this.#now()) return reject('account-restricted')
     const quoted = plan.quoteKey ? this.#quotes.get(plan.quoteKey) : undefined // unknown or expired quote: send as plain text
 

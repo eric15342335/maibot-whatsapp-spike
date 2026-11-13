@@ -267,6 +267,13 @@ test('live: not a member of any group is fatal; partial membership enables only 
   void dir
 })
 
+test('live: with private chats on, no group membership is not fatal and private replies may go out', async () => {
+  const L = await startLive({ make: () => fakeSock(undefined, [HUMAN]), env: { WA_PRIVATE_CHATS: '1' } })
+  await upd(L.socks[0]!, { connection: 'open' })
+  assert.ok(L.logs.some(l => l.event === 'whatsapp-open' && l.groups === 0))
+  await L.h.stop()
+})
+
 test('live: transient close reconnects with bounded backoff, drops stale replays, then gives up', async () => {
   const L = await startLive()
   await upd(L.socks[0]!, { connection: 'open' })

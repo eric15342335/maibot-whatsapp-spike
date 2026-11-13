@@ -92,7 +92,7 @@ export function inboundSegments(
   if (
     typeof ctx?.stanzaId === 'string' &&
     STANZA_ID.test(ctx.stanzaId) &&
-    (!ctx.remoteJid || rawChats.includes(normJid(ctx.remoteJid)))
+    (!ctx.remoteJid || rawChats.includes(normJid(ctx.remoteJid)) || dir.canonical(normJid(ctx.remoteJid)) === chat)
   ) {
     const qp = normJid(ctx.participant)
     if (isUserJid(qp)) {

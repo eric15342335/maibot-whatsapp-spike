@@ -130,7 +130,7 @@ test('private replies refused: unknown person, group receiver, missing receiver,
   delete none.message_info.receiver_info
   await out(none)
   await emit([msg('d1', HUMAN, 'hi')])
-  a.sendsEnabled.clear()
+  a.whatsappVerified = false
   await out(pframe('mai-4', HUMAN, T))
   assert.equal(wa.sends.length, 0)
   assert.deepEqual(rejects(logs), ['private', 'receiver', 'receiver', 'sends-disabled'])
@@ -177,4 +177,51 @@ test('config: WA_PRIVATE_CHATS accepts only empty, 0 or 1', () => {
     () => loadConfig({ ...BASE, WA_PRIVATE_CHATS: 'yes' }),
     (e: Error) => e instanceof ConfigError && e.message.includes('WA_PRIVATE_CHATS') && !e.message.includes('yes'),
   )
+})
+
+test('private replies need only a verified identity, not group membership', async () => {
+  const { a, wa, emit, out } = setup({ privateChats: true })
+  await emit([msg('d1', HUMAN, 'hi')])
+  a.sendsEnabled.clear() // the group checks are still running after connect
+  await out(pframe('mai-1', HUMAN, T))
+  assert.equal(wa.sends.length, 1)
+})
+
+test('private send failures never log the person id, even a short one', async () => {
+  const { wa, emit, out, logs } = setup({ privateChats: true })
+  await emit([msg('d1', HUMAN_LID, 'hi', { remoteJidAlt: HUMAN })])
+  wa.sendMessage = async () => {
+    throw new Error('failed sending to 321@lid (111@s.whatsapp.net, 111:3@s.whatsapp.net)')
+  }
+  await out(pframe('mai-1', HUMAN, T))
+  const text = JSON.stringify(logs)
+  for (const id of ['321', '111']) assert.ok(!text.includes(id), id)
+  assert.deepEqual(
+    logs.filter(l => l.event === 'send-uncertain'),
+    [{ event: 'send-uncertain', group: 'private', reason: 'failed sending to #@ (#@, #@)' }],
+  )
+})
+
+test('a frame naming an inherited property is refused before any reservation or rate slot', async () => {
+  const { a, store, wa, emit, out, logs } = setup({ privateChats: true, sendMaxPerMinute: 1 })
+  await emit([msg('d1', HUMAN, 'hi')])
+  for (const [i, id] of ['toString', 'constructor', '__proto__', 'hasOwnProperty'].entries()) {
+    await out(pframe(`mai-x${i}`, id, T))
+  }
+  assert.deepEqual(rejects(logs), ['private', 'private', 'private', 'private'])
+  assert.equal(store.outbound('toString|mai-x0'), undefined)
+  await out(pframe('mai-ok', HUMAN, T)) // the single rate slot is still free
+  assert.equal(wa.sends.length, 1)
+  void a
+})
+
+test('a DM quote resolves through a learned alias when the new message has no remoteJidAlt', async () => {
+  const { mai, emit, out } = setup({ privateChats: true })
+  await emit([msg('d1', HUMAN_LID, 'hi', { remoteJidAlt: HUMAN })])
+  await out(pframe('mai-p1', HUMAN, T))
+  // Later the person writes from the phone number chat and quotes the bot message sent in the LID chat.
+  await emit([
+    msg('d2', HUMAN, '', { message: ext('回你', { stanzaId: 'OUT1', participant: SELF_LID, remoteJid: HUMAN_LID }) }),
+  ])
+  assert.deepEqual(mai.frames.at(-1).message_segment.data[0], { type: 'reply', data: 'mai-p1' })
 })

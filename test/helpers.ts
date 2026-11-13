@@ -93,6 +93,7 @@ export function setup(over: Partial<AdapterOptions> & { dir?: string | null } = 
   a.attach(wa)
   a.sendsEnabled.add(A)
   a.sendsEnabled.add(B)
+  a.whatsappVerified = true
   const emit = async (messages: WAMessage[], type = 'notify') => {
     wa.ev.emit('messages.upsert', { type, messages })
     await a.idle()

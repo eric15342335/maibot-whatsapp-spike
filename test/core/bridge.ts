@@ -22,6 +22,7 @@ const adapter = new Adapter({
 adapter.attach(wa)
 adapter.sendsEnabled.add(A)
 adapter.sendsEnabled.add(B)
+adapter.whatsappVerified = true
 const now = () => Math.floor(Date.now() / 1000)
 
 for await (const line of createInterface({ input: process.stdin })) {

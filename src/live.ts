@@ -157,7 +157,8 @@ export async function runLive(
       else log('group-not-member', { group: g })
     }
     store.save()
-    if (!enabled.size) throw new Fatal('bot is not a member of any allowlisted group')
+    // With private chats on, the bot is still useful outside every group, so it keeps running.
+    if (!enabled.size && !cfg.privateChats) throw new Fatal('bot is not a member of any allowlisted group')
     adapter.sendsEnabled.clear()
     for (const g of enabled) adapter.sendsEnabled.add(g)
     return true
@@ -195,7 +196,8 @@ export async function runLive(
         }
         if (u?.connection === 'open') {
           checkIdentity(s)
-          adapter.sendsEnabled.clear() // no sends until membership is confirmed on this socket
+          adapter.sendsEnabled.clear() // no group sends until membership is confirmed on this socket
+          adapter.whatsappVerified = true // checkIdentity passed, so private replies may go out during the group checks
           adapter.attach(s) // listen now, so messages arriving during the group checks are not lost
           let current: boolean
           try {
