@@ -109,3 +109,9 @@ Changes:
 - History messages leave Baileys only through `messaging-history.set`, which the adapter does not listen to. `messages.upsert` with `append` is ignored because only `notify` is handled (`Adapter.receive`). Tests cover both.
 
 Whether the timeouts stop is not proven offline. After the next deploy, check that the `DISABLING ALL SYNC` line is gone and watch `send-uncertain` over a busy period.
+
+## Fix 7: one outbound queue per chat
+
+A send can hang for up to the 20 s send timeout. With one outbound queue, that stalled every other group and private chat behind it. Each destination chat (`g|<group jid>`, `p|<private canonical key>`, or one shared key for frames that name no chat) now has its own serial queue, so order inside a chat is still first in, first out. The cap of 100 queued frames is global across chats, and a frame over it is dropped with the same `drop` / `queue-full` log as before. A chat's queue is deleted when it empties.
+
+The rate cap and the minimum interval stay shared. A send reserves its slot in one step before any await: `start = max(now, nextSlot)`, `nextSlot = start + interval`, and the start time goes into the per-minute list. Two chats cannot take the same slot. A chat waits only on its own reserved start time, so a stalled send in chat A holds no lock that chat B needs. A reserved slot that is then rejected (kill switch, stale, WhatsApp down) is not given back, so the cap errs on the safe side.

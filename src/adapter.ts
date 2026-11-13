@@ -93,6 +93,42 @@ class SerialQueue {
   }
 }
 
+/**
+ * One serial queue per chat, with one cap on the jobs waiting across all chats.
+ * A chat's queue exists only while it has jobs, so the map stays small.
+ */
+class ChatQueues {
+  readonly #chats = new Map<string, { tail: Promise<void>; n: number }>()
+  #pending = 0
+  readonly #max: number
+  readonly #onError: (e: unknown) => void
+  constructor(max: number, onError: (e: unknown) => void) {
+    this.#max = max
+    this.#onError = onError
+  }
+  get size(): number {
+    return this.#chats.size
+  }
+  push(key: string, fn: () => Promise<void>): boolean {
+    if (this.#pending >= this.#max) return false
+    this.#pending++
+    const chat = this.#chats.get(key) ?? { tail: Promise.resolve(), n: 0 }
+    chat.n++
+    this.#chats.set(key, chat)
+    chat.tail = chat.tail
+      .then(fn)
+      .catch(this.#onError)
+      .finally(() => {
+        this.#pending--
+        if (--chat.n === 0) this.#chats.delete(key)
+      })
+    return true
+  }
+  async idle(): Promise<void> {
+    while (this.#chats.size) await Promise.all([...this.#chats.values()].map(c => c.tail)) // eslint-disable-line no-await-in-loop
+  }
+}
+
 /** Small LRU cache with expiry. Kept in memory so quoted message bodies stay off disk. */
 class ExpiringCache<V> {
   readonly #m = new Map<string, { v: V; at: number }>()
@@ -133,7 +169,7 @@ export class Adapter {
   readonly #log: Log
   readonly #now: () => number
   readonly #inQ: SerialQueue
-  readonly #outQ: SerialQueue
+  readonly #outQ: ChatQueues
   readonly #quotes: ExpiringCache<WAMessage>
   readonly #own: ExpiringCache<proto.IMessage>
   readonly #names = new Map<string, { name: string; at: number }>()
@@ -142,7 +178,8 @@ export class Adapter {
   readonly #metaGen = new Map<string, number>()
   readonly #inflight = new Map<string, Promise<GroupMeta | undefined>>()
   readonly #recentSends: number[] = []
-  #lastSend = 0
+  /** Earliest time the next send may start. Slots are reserved in one step, so chats cannot send together. */
+  #nextSlot = 0
 
   constructor(o: AdapterOptions) {
     if (!PN_JID.test(o.account) || !o.groups.length || !o.groups.every(g => GROUP_JID.test(g)))
@@ -153,7 +190,7 @@ export class Adapter {
     this.#now = o.now ?? Date.now
     const onError = (e: unknown) => this.#log('error', { message: errMessage(e) })
     this.#inQ = new SerialQueue(QUEUE_MAX, onError)
-    this.#outQ = new SerialQueue(QUEUE_MAX, onError)
+    this.#outQ = new ChatQueues(QUEUE_MAX, onError)
     this.#quotes = new ExpiringCache(QUOTE_MAX, QUOTE_TTL_MS, this.#now)
     this.#own = new ExpiringCache(QUOTE_MAX, QUOTE_TTL_MS, this.#now)
   }
@@ -258,7 +295,15 @@ export class Adapter {
   }
   /** Queue a frame received from MaiBot. Returns false if the queue is full. */
   onFrame(raw: unknown): boolean {
-    return this.#enqueue(this.#outQ, () => this.deliver(raw))
+    const key = chatQueueKey(raw)
+    if (this.#outQ.push(key, () => this.deliver(raw))) return true
+    this.dropped.queue++
+    this.#log('drop', { reason: 'queue-full' })
+    return false
+  }
+  /** Number of chats with queued sends. */
+  get chatQueues(): number {
+    return this.#outQ.size
   }
   async idle(): Promise<void> {
     await this.#inQ.idle()
@@ -412,7 +457,11 @@ export class Adapter {
       this.dropped.rate++
       return reject('rate-cap')
     }
-    const wait = this.#lastSend + this.#o.sendMinIntervalMs - this.#now()
+    // Reserve the rate slot and the send time in one step, before any await, so another chat cannot take the same one.
+    const start = Math.max(this.#now(), this.#nextSlot)
+    this.#nextSlot = start + this.#o.sendMinIntervalMs
+    this.#recentSends.push(start)
+    const wait = start - this.#now()
     if (wait > 0) await (this.#o.sleep ?? (ms => new Promise(r => setTimeout(r, ms))))(wait)
     if (this.#killed()) return reject('kill-switch') // the operator may have pulled it during the wait
     if (isStale(plan.time, this.#now() / 1000, this.#o.maxAgeSec)) return reject('stale') // a long wait can age it out
@@ -423,8 +472,6 @@ export class Adapter {
     // Save the reservation before sending. If the send times out we cannot tell whether it posted, so this id is not sent again.
     store.setOutbound(rkey, 'reserved')
     store.save()
-    this.#lastSend = this.#now()
-    this.#recentSends.push(this.#lastSend)
     const where = plan.private ? 'private' : plan.group // logs never carry a person's id
     const content = { text: plan.text, ...(plan.mentions.length ? { mentions: plan.mentions } : {}) }
     let result: WAMessage | undefined
@@ -458,6 +505,21 @@ export class Adapter {
     this.#o.store.save()
     this.#log('send-uncertain', { group, reason })
   }
+}
+
+/** Queue key for a frame: the destination chat. Frames that name no chat share one queue and are rejected there. */
+function chatQueueKey(raw: unknown): string {
+  try {
+    const text = typeof raw === 'string' ? raw : Buffer.isBuffer(raw) ? raw.toString('utf8') : ''
+    const info = JSON.parse(text)?.message_info
+    const group = info?.group_info?.group_id
+    if (typeof group === 'string') return `g|${group}`
+    const user = info?.receiver_info?.user_info?.user_id
+    if (typeof user === 'string') return `p|${user}`
+  } catch {
+    // not a routable frame
+  }
+  return ''
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
