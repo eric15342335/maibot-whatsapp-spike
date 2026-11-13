@@ -78,3 +78,7 @@ Seven read-only Codex runs: `gpt-6-luna` at xhigh on adapter.ts, translate.ts, s
 1. The fallback could pick a notification. It now skips `is_notify` messages, as the planner does.
 2. In Focus mode one planner sees several chats, so an id from another chat could become a reply in this one. The fallback is off in Focus mode (`focus_mode` is false in this deployment).
 3. The tests stopped right after the lookup, so they did not prove the new id was used. They now read the id the reply extensions receive.
+
+## Send rate cap (fix 6)
+
+`WA_SEND_MAX_PER_MIN` now accepts 1 to 60 (it was 1 to 30). The default stays 6. The live pilot env file sets `WA_SEND_MAX_PER_MIN=60` and `WA_SEND_MIN_INTERVAL_MS=1000`, which takes effect at the next adapter restart.

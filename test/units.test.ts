@@ -40,7 +40,8 @@ test('config: boundary values are accepted', () => {
     { MAIBOT_TOKEN: '12345678' },
     { WA_MAX_AGE_SEC: '10' },
     { WA_MAX_AGE_SEC: '3600' },
-    { WA_SEND_MAX_PER_MIN: '30' },
+    { WA_SEND_MAX_PER_MIN: '60' },
+    { WA_SEND_MIN_INTERVAL_MS: '1000' },
     { WA_GROUPS: '12345-12345@g.us' },
   ]) {
     assert.doesNotThrow(() => loadConfig({ ...BASE, ...env }), JSON.stringify(env))
@@ -72,7 +73,7 @@ test('config: each bad value is rejected and named without echoing the value', (
     [{ WA_MAX_AGE_SEC: '9' }, /WA_MAX_AGE_SEC/],
     [{ WA_MAX_AGE_SEC: '3601' }, /WA_MAX_AGE_SEC/],
     [{ WA_MAX_AGE_SEC: '1.5' }, /WA_MAX_AGE_SEC/],
-    [{ WA_SEND_MAX_PER_MIN: '31' }, /WA_SEND_MAX_PER_MIN/],
+    [{ WA_SEND_MAX_PER_MIN: '61' }, /WA_SEND_MAX_PER_MIN/],
   ]
   for (const [env, re] of cases) {
     assert.throws(

@@ -75,7 +75,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
   const limits: Limits = {
     maxAgeSec: int(env, 'WA_MAX_AGE_SEC', DEFAULT_LIMITS.maxAgeSec, 10, 3600, errors),
     sendMinIntervalMs: int(env, 'WA_SEND_MIN_INTERVAL_MS', DEFAULT_LIMITS.sendMinIntervalMs, 500, 600000, errors),
-    sendMaxPerMinute: int(env, 'WA_SEND_MAX_PER_MIN', DEFAULT_LIMITS.sendMaxPerMinute, 1, 30, errors),
+    sendMaxPerMinute: int(env, 'WA_SEND_MAX_PER_MIN', DEFAULT_LIMITS.sendMaxPerMinute, 1, 60, errors),
     sendTimeoutMs: int(env, 'WA_SEND_TIMEOUT_MS', DEFAULT_LIMITS.sendTimeoutMs, 1000, 120000, errors),
     maxTextLength: DEFAULT_LIMITS.maxTextLength,
   }
