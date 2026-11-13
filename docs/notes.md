@@ -82,3 +82,7 @@ Seven read-only Codex runs: `gpt-6-luna` at xhigh on adapter.ts, translate.ts, s
 ## Send rate cap (fix 6)
 
 `WA_SEND_MAX_PER_MIN` now accepts 1 to 60 (it was 1 to 30). The default stays 6. The live pilot env file sets `WA_SEND_MAX_PER_MIN=60` and `WA_SEND_MIN_INTERVAL_MS=1000`, which takes effect at the next adapter restart.
+
+## LLM reasoning effort default: low
+
+On `max` effort the utils model hit its token limit 12 times in the live logs (2026-11-13 audit), so `LLM_REASONING_EFFORT` now defaults to `low` in `deploy/configure_maibot.py` and in the env file template that `wa.sh` writes. `none` still drops the parameter. Secrets files made from the old template keep `max` until edited. `test/core/test_configure_defaults.py` pins the default.

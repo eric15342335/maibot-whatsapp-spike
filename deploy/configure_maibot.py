@@ -56,7 +56,7 @@ def catalog(doc) -> None:
             "visual": False,
         }
     )
-    effort = env("LLM_REASONING_EFFORT", "max")
+    effort = env("LLM_REASONING_EFFORT", "low")
     if effort != "none":
         model["extra_params"] = {"chat_template_kwargs": {"reasoning_effort": effort}}
     providers = tomlkit.aot()

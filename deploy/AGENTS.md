@@ -34,7 +34,7 @@ Everything goes through `deploy/wa.sh`. Run `deploy/wa.sh help` for the command 
 | MaiBot WebUI | http://127.0.0.1:18001 |
 | LLM | on the host; containers reach it at `host.docker.internal` |
 
-Secrets file keys: `WA_BOT_JID`, `WA_GROUPS` (comma-separated), `MAIBOT_URL` (set by `configure`), `MAIBOT_TOKEN`, `WA_LIVE_ACK`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_REASONING_EFFORT` (`none` drops the parameter), `BOT_NICKNAME`, `BOT_MAX_CONTEXT` (chat history messages the planner sees, default 200), `BOT_CLEAR_USERS` (comma-separated WhatsApp ids, such as `85291234567@s.whatsapp.net`, that may send `/clear` to reset the bot's short-term context in a chat; others get 你没有权限使用此命令), `WA_SEND_MAX_PER_MIN` (sends per minute across all chats, 1 to 60, `WA_SEND_MIN_INTERVAL_MS` 500 to 600000), `WA_PRIVATE_CHATS` (`1` lets anyone DM the bot and get replies; the bot can only reply to people who messaged it first).
+Secrets file keys: `WA_BOT_JID`, `WA_GROUPS` (comma-separated), `MAIBOT_URL` (set by `configure`), `MAIBOT_TOKEN`, `WA_LIVE_ACK`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_REASONING_EFFORT` (default `low`; `none` drops the parameter), `BOT_NICKNAME`, `BOT_MAX_CONTEXT` (chat history messages the planner sees, default 200), `BOT_CLEAR_USERS` (comma-separated WhatsApp ids, such as `85291234567@s.whatsapp.net`, that may send `/clear` to reset the bot's short-term context in a chat; others get 你没有权限使用此命令), `WA_SEND_MAX_PER_MIN` (sends per minute across all chats, 1 to 60, `WA_SEND_MIN_INTERVAL_MS` 500 to 600000), `WA_PRIVATE_CHATS` (`1` lets anyone DM the bot and get replies; the bot can only reply to people who messaged it first).
 
 ## Reading logs
 
@@ -57,6 +57,7 @@ MaiBot logs are Chinese. `检测到新的@消息` means it saw a mention, `工�
 
 - Planner latency is about 17.5 s per 1k output tokens, and prompt size barely matters (fit over 58 calls, prompts 2.9k to 9.1k tokens). That is why `BOT_MAX_CONTEXT` went from 50 to 200: 50 messages covered only about 11 minutes of a busy group.
 - `max_tokens` counts reasoning. At 8192, the utils task (person fact writeback) hit the limit on 9 of 47 calls. Limits now: replyer and learner 16384, planner and utils 32768 (`deploy/configure_maibot.py`).
+- On `max` reasoning effort the utils model hit its token limit 12 times in the live logs (2026-11-13 audit), so `LLM_REASONING_EFFORT` defaults to `low`. Secrets files created from the old template still say `max` and override the default, so change that line to `low` before running `wa.sh configure`. Raise it only with a reason.
 
 ## Known gotchas
 
