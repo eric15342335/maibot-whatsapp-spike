@@ -181,9 +181,7 @@ async def test_outbound_via_actual_broker_and_legacy_driver(
     assert result["sends"] == [
         {"group": A, "content": {"text": expected_text, "mentions": ["321@lid"]}, "quoted": "cmd"},
     ]
-    echo = result["frames"][0]["content"]
-    assert echo["echo"] == "mai-core-1"
-    assert echo["actual_id"] == f"wa1|{BOT}|{A}|{BOT}|OUT1"
+    assert result["frames"] == [], "no message_id_echo: MaiBot renames only its database copy, not the planner history"
 
     assert_tampered_copies_rejected(bridge, transport.captured[0])
     await manager.stop()

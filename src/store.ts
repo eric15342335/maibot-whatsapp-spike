@@ -6,7 +6,9 @@ import { LID_JID, PN_JID } from './config.ts'
 import type { Directory } from './translate.ts'
 
 export type OutboundStatus = 'reserved' | 'sent' | 'uncertain'
-type Outbound = { status: OutboundStatus; actual?: string; at: number }
+// byMid: MaiBot knows this message by its own id. Records written before that change were echoed, so MaiBot's
+// database holds the WhatsApp key for them instead.
+type Outbound = { status: OutboundStatus; actual?: string; at: number; byMid?: true }
 
 type State = {
   v: 1
@@ -126,17 +128,22 @@ export class Store implements Directory {
     return this.s.outbound[key]
   }
   setOutbound(key: string, status: OutboundStatus, actual?: string): void {
-    this.s.outbound[key] = { status, at: this.now(), ...(actual ? { actual } : {}) }
+    this.s.outbound[key] = { status, at: this.now(), byMid: true, ...(actual ? { actual } : {}) }
   }
-  /** True if this adapter sent the message with this key and WhatsApp confirmed it. */
-  sentActual(actual: string): boolean {
-    for (const o of Object.values(this.s.outbound)) if (o.actual === actual) return true
-    return false
+  /** WhatsApp key of a message this adapter sent to the group for MaiBot id `mid`, once WhatsApp confirmed it. */
+  ownActual(group: string, mid: string): string | undefined {
+    const o = this.s.outbound[`${group}|${mid}`]
+    return o?.status === 'sent' ? o.actual : undefined
   }
 
-  /** True if this adapter forwarded or sent the message with this key. */
-  knownMessage(key: string): boolean {
-    return this.seen(key) || this.sentActual(key)
+  /** The id MaiBot uses for a message with this WhatsApp key, or undefined if this adapter never forwarded or sent it. */
+  replyTarget(group: string, key: string): string | undefined {
+    if (this.seen(key)) return key
+    const prefix = `${group}|`
+    for (const [k, o] of Object.entries(this.s.outbound)) {
+      if (o.actual === key && k.startsWith(prefix)) return o.byMid ? k.slice(prefix.length) : key
+    }
+    return undefined
   }
 
   save(): void {

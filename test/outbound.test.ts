@@ -36,7 +36,7 @@ test('kill switch pulled during the pacing wait stops the send', async () => {
   assert.ok(logs.some(l => l.event === 'reject' && l.reason === 'kill-switch'))
 })
 
-test('reactive quoted reply + confirmed echo; bot quote round-trips to echoed id', async () => {
+test('reactive quoted reply; bot quote round-trips to the MaiBot id', async () => {
   const { wa, mai, emit, out } = setup()
   await emit([msg('in1', A, '测试回复')])
   await out(
@@ -49,11 +49,11 @@ test('reactive quoted reply + confirmed echo; bot quote round-trips to echoed id
   assert.equal(wa.sends[0]!.g, A)
   assert.equal(wa.sends[0]!.content.text, '鲸鱼收到！')
   assert.equal(wa.sends[0]!.opts.quoted.key.id, 'in1')
-  assert.deepEqual(echoes(mai.frames), [{ type: 'echo', echo: 'mai-1', actual_id: K(A, BOT, 'OUT1') }])
-  // Human quotes the bot's message (addressed via the bot LID). The quote id uses the same namespace as the echo.
+  assert.deepEqual(echoes(mai.frames), [])
+  // Human quotes the bot's message (addressed via the bot LID). The quote carries the id MaiBot gave it.
   await emit([msg('in2', A, '', { message: ext('回鱼', { stanzaId: 'OUT1', participant: SELF_LID }) })])
-  assert.deepEqual(mai.frames.at(-1).message_segment.data[0], { type: 'reply', data: K(A, BOT, 'OUT1') })
-  // MaiBot can quote the bot's own message back.
+  assert.deepEqual(mai.frames.at(-1).message_segment.data[0], { type: 'reply', data: 'mai-1' })
+  // MaiBot can quote the bot's own message back by WhatsApp key too (older, echoed messages).
   await out(
     frame('mai-2', A, [
       { type: 'reply', data: K(A, BOT, 'OUT1') },
@@ -70,7 +70,7 @@ test('proactive unsolicited message to an allowlisted group', async () => {
     wa.sends.map(s => [s.g, s.content.text]),
     [[B, '主动搭话']],
   )
-  assert.deepEqual(echoes(mai.frames), [{ type: 'echo', echo: 'pro-1', actual_id: K(B, BOT, 'OUT1') }])
+  assert.deepEqual(echoes(mai.frames), [])
 })
 
 test('native mentions use verified members and keep the group addressing mode', async () => {
@@ -217,18 +217,18 @@ test('crash while a send is pending: the saved reservation blocks a repost after
   assert.equal(second.wa.sends.length, 0, 'not posted again')
 })
 
-test('duplicate MaiBot id: one WhatsApp post, echo repeated', async () => {
-  const { wa, mai, out } = setup()
+test('duplicate MaiBot id: one WhatsApp post, later copies rejected', async () => {
+  const { wa, mai, out, logs } = setup()
   const f = frame('dup', A, [{ type: 'text', data: 'once' }])
   await out(f)
   await out(f)
   await out(f)
   assert.equal(wa.sends.length, 1)
-  assert.equal(echoes(mai.frames).length, 3)
-  assert.ok(echoes(mai.frames).every(e => e.actual_id === K(A, BOT, 'OUT1')))
+  assert.equal(echoes(mai.frames).length, 0)
+  assert.equal(logs.filter(l => l.reason === 'duplicate').length, 2)
 })
 
-test('send failure, ambiguous timeout and unconfirmed result: no echo, never re-posted', async () => {
+test('send failure, ambiguous timeout and unconfirmed result: never re-posted', async () => {
   const { wa, mai, out, a } = setup({ sendTimeoutMs: 30 })
   let attempts = 0
   wa.sendMessage = async () => {
@@ -280,7 +280,7 @@ test('kill switch stops both directions; sends-disabled group refused', async ()
   void a
 })
 
-test('MaiBot disconnected: inbound dropped (counted), echo skipped but send recorded', async () => {
+test('MaiBot disconnected: inbound dropped (counted), send still recorded', async () => {
   const { mai, emit, out, a, wa, store } = setup()
   mai.connected = false
   await emit([msg('d1', A, 'hello')])
@@ -352,4 +352,31 @@ test('send errors are logged with long digit runs masked', async () => {
     logs.filter(l => l.event === 'send-uncertain').map(l => l.reason),
     ['rejected for # in #'],
   )
+})
+
+// Regression, seen live: MaiBot's message_id_echo renames the bot's message only in its database. The planner's
+// in-memory history keeps the MaiBot id, so a quote carrying the WhatsApp key pointed at a message the planner
+// could not find ("未找到要回复的目标消息"). Quotes of the bot must carry the id MaiBot assigned.
+test('bot quotes carry the MaiBot id and no echo is sent, so the planner can resolve them', async () => {
+  const { wa, mai, emit, out } = setup()
+  await out(frame('mai-7', A, [{ type: 'text', data: '我先说' }]))
+  assert.deepEqual(echoes(mai.frames), [], 'no echo: it would desync the planner history from the database')
+  await emit([msg('in2', A, '', { message: ext('回鱼', { stanzaId: 'OUT1', participant: SELF_LID }) })])
+  assert.deepEqual(mai.frames.at(-1).message_segment.data[0], { type: 'reply', data: 'mai-7' })
+  // MaiBot quotes its own message by its own id: it goes out quoted.
+  await out(
+    frame('mai-8', A, [
+      { type: 'reply', data: 'mai-7' },
+      { type: 'text', data: '再说一次' },
+    ]),
+  )
+  assert.equal(wa.sends[1]!.opts.quoted?.key.id, 'OUT1')
+  // Its own id from another group is not a quote here.
+  await out(
+    frame('mai-9', B, [
+      { type: 'reply', data: 'mai-7' },
+      { type: 'text', data: 'x' },
+    ]),
+  )
+  assert.equal(wa.sends[2]!.opts.quoted, undefined)
 })

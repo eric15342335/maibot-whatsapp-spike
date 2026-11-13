@@ -6,7 +6,6 @@ import { GROUP_JID, LID_JID, PN_JID, type Limits } from './config.ts'
 import type { Store } from './store.ts'
 import {
   STANZA_ID,
-  echoFrame,
   inboundFrame,
   inboundSegments,
   isUserJid,
@@ -293,6 +292,7 @@ export class Adapter {
       maxAgeSec: this.#o.maxAgeSec,
       nowSec: this.#now() / 1000,
       memberJid: (g, c) => store.memberJid(g, c),
+      ownActual: (g, m) => store.ownActual(g, m),
     })
     if (!parsed.ok) {
       if (parsed.reason !== 'custom') reject(parsed.reason)
@@ -305,11 +305,7 @@ export class Adapter {
     const quoted = plan.quoteKey ? this.#quotes.get(plan.quoteKey) : undefined // unknown or expired quote: send as plain text
 
     const rkey = `${plan.group}|${plan.mid}`
-    const prev = store.outbound(rkey)
-    if (prev) {
-      if (prev.status === 'sent' && prev.actual) await this.#echo(plan.mid, prev.actual)
-      return reject('duplicate')
-    }
+    if (store.outbound(rkey)) return reject('duplicate')
     if (!this.#takeRateSlot()) {
       this.dropped.rate++
       return reject('rate-cap')
@@ -343,8 +339,9 @@ export class Adapter {
     store.save()
     this.#quotes.set(actual, result)
     if (result.message) this.#own.set(`${plan.group}|${rid}`, result.message)
+    // No message_id_echo: MaiBot would rename the message in its database but not in the planner's live history,
+    // and quotes would then point at an id the planner cannot find. Inbound quotes map back to plan.mid instead.
     this.#log('sent', { group: plan.group, mentions: plan.mentions.length, quoted: !!quoted })
-    await this.#echo(plan.mid, actual)
   }
 
   #takeRateSlot(): boolean {
@@ -357,15 +354,6 @@ export class Adapter {
     this.#o.store.setOutbound(rkey, 'uncertain')
     this.#o.store.save()
     this.#log('send-uncertain', { group, reason })
-  }
-
-  /** Tell MaiBot the real WhatsApp id. Called only after WhatsApp returned one. Lost if MaiBot is disconnected. */
-  async #echo(mid: string, actual: string): Promise<void> {
-    if (!this.#o.mai.connected) {
-      this.#log('drop', { reason: 'echo-maibot-down' })
-      return
-    }
-    await this.#o.mai.send(echoFrame(mid, actual))
   }
 }
 

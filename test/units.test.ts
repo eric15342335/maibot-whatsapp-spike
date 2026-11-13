@@ -143,7 +143,7 @@ test('store: save prunes by age and by size, oldest first', () => {
   let now = NOW
   const s = new Store(null, BOT, { now: () => now })
   s.markSeen('old')
-  s.setOutbound('old', 'sent', 'wa1|x')
+  s.setOutbound(`${A}|old`, 'sent', 'wa1|x')
   now += 2 * 24 * 3600 * 1000
   s.markSeen('mid')
   s.save()
@@ -152,14 +152,16 @@ test('store: save prunes by age and by size, oldest first', () => {
   s.save()
   assert.ok(!s.seen('old'), 'past the seen TTL is dropped')
   assert.ok(s.seen('mid'))
-  assert.ok(s.sentActual('wa1|x'))
+  assert.equal(s.ownActual(A, 'old'), 'wa1|x')
+  assert.equal(s.replyTarget(A, 'wa1|x'), 'old', 'quotes of the bot map back to the MaiBot id')
+  assert.equal(s.replyTarget(B, 'wa1|x'), undefined, 'not from another group')
   now = NOW + 7 * 24 * 3600 * 1000
   s.save()
-  assert.ok(s.outbound('old'), 'exactly at the outbound TTL is kept')
+  assert.ok(s.outbound(`${A}|old`), 'exactly at the outbound TTL is kept')
   now += 1
   s.save()
-  assert.equal(s.outbound('old'), undefined)
-  assert.ok(!s.sentActual('wa1|x'))
+  assert.equal(s.outbound(`${A}|old`), undefined)
+  assert.equal(s.replyTarget(A, 'wa1|x'), undefined)
 
   const big = new Store(null, BOT, { now: () => now })
   for (let i = 0; i <= 20000; i++) {
@@ -262,6 +264,7 @@ const policy: OutboundPolicy = {
   maxAgeSec: 120,
   nowSec: NOW_S,
   memberJid: (g, c) => (g === A && c === HUMAN ? HUMAN_LID : undefined),
+  ownActual: (g, m) => (g === A && m === 'mine' ? K(A, BOT, 'M1') : undefined),
 }
 const out = (data: unknown[], extra: Record<string, unknown> = {}, top: Record<string, unknown> = {}) =>
   JSON.stringify(frame('mai-1', A, data, extra, top))
@@ -342,4 +345,23 @@ test('parseOutbound: accepted shapes', () => {
   const foreign = accepted(out([{ type: 'reply', data: `wa1|${BOT}|${B}|${HUMAN}|q1` }, T]))
   assert.equal(foreign.quoteKey, undefined, 'a quote key from another group is dropped')
   assert.equal(accepted(out([{ type: 'text', data: 'x'.repeat(LIMIT) }])).text.length, LIMIT)
+})
+
+test('store: reservations written before the no-echo change still quote by WhatsApp key', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wa-legacy-'))
+  const legacy = { status: 'sent', actual: K(A, BOT, 'L1'), at: NOW }
+  const state = { v: 1, account: BOT, canon: {}, pairs: {}, members: {}, seen: {}, outbound: { [`${A}|old`]: legacy } }
+  writeFileSync(join(dir, 'state.json'), JSON.stringify(state))
+  const s = new Store(dir, BOT, { now: () => NOW })
+  assert.equal(s.replyTarget(A, K(A, BOT, 'L1')), K(A, BOT, 'L1'), 'MaiBot renamed these in its database')
+  assert.equal(s.ownActual(A, 'old'), K(A, BOT, 'L1'))
+  s.setOutbound(`${A}|new`, 'sent', K(A, BOT, 'N1'))
+  assert.equal(s.replyTarget(A, K(A, BOT, 'N1')), 'new')
+  s.setOutbound(`${A}|unc`, 'uncertain')
+  assert.equal(s.ownActual(A, 'unc'), undefined, 'only confirmed sends can be quoted')
+})
+
+test('parseOutbound: the bot quoting its own message by MaiBot id', () => {
+  assert.equal(accepted(out([{ type: 'reply', data: 'mine' }, T])).quoteKey, K(A, BOT, 'M1'))
+  assert.equal(accepted(out([{ type: 'reply', data: 'unknown' }, T])).quoteKey, undefined)
 })

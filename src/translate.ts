@@ -21,7 +21,8 @@ export type Segment = { type: 'text' | 'at' | 'reply'; data: string }
 export interface Directory {
   canonical(jid: string): string
   memberJid(group: string, canonical: string): string | undefined
-  knownMessage(key: string): boolean
+  /** The id MaiBot knows a forwarded or sent message by, or undefined if this adapter never handled it. */
+  replyTarget(group: string, key: string): string | undefined
 }
 
 export const isUserJid = (x: unknown): x is string => typeof x === 'string' && (PN_JID.test(x) || LID_JID.test(x))
@@ -33,7 +34,7 @@ export function normJid(x: unknown): string {
     return ''
   }
 }
-/** Message id used for inbound ids, quotes and echoes. Stanza ids repeat across chats and senders, so the key includes account, group and sender. */
+/** Message id used for inbound ids and quotes. Stanza ids repeat across chats and senders, so the key includes account, group and sender. */
 export const messageKey = (account: string, group: string, sender: string, id: string): string =>
   `wa1|${account}|${group}|${sender}|${id}`
 
@@ -79,7 +80,8 @@ export function inboundSegments(account: string, group: string, c: TextContent, 
     const qp = normJid(ctx.participant)
     if (isUserJid(qp)) {
       const qid = messageKey(account, group, dir.canonical(qp), ctx.stanzaId)
-      if (dir.knownMessage(qid)) segs.push({ type: 'reply', data: qid })
+      const target = dir.replyTarget(group, qid)
+      if (target) segs.push({ type: 'reply', data: target })
     }
   }
   const mentioned = Array.isArray(ctx?.mentionedJid) ? ctx.mentionedJid : []
@@ -117,12 +119,6 @@ export function inboundFrame(i: InboundFrameInput) {
   }
 }
 
-export const echoFrame = (mid: string, actual: string) => ({
-  is_custom_message: true,
-  message_type_name: 'message_id_echo',
-  content: { type: 'echo', echo: mid, actual_id: actual },
-})
-
 // outbound
 export type SendPlan = { group: string; mid: string; time: number; text: string; mentions: string[]; quoteKey?: string }
 export type OutboundReject =
@@ -149,6 +145,8 @@ export type OutboundPolicy = {
   maxAgeSec: number
   nowSec: number
   memberJid(group: string, canonical: string): string | undefined
+  /** WhatsApp key of the bot's own message that MaiBot calls `mid` in this group. */
+  ownActual(group: string, mid: string): string | undefined
 }
 
 /** Outbound frames older than this are dropped. MaiBot replies can take a while, so the floor is 10 minutes. */
@@ -191,8 +189,10 @@ export function parseOutbound(raw: unknown, p: OutboundPolicy): Result<SendPlan,
   for (const s of segs) {
     if (s?.type === 'text' && typeof s.data === 'string') text += s.data
     else if (s?.type === 'reply' && typeof s.data === 'string') {
-      // Quote only messages from this account and group. Other keys are ignored and the text goes out unquoted.
+      // Quote only messages from this account and group: a WhatsApp key, or MaiBot's id for one of the bot's own
+      // messages. Anything else is ignored and the text goes out unquoted.
       if (s.data.startsWith(`wa1|${p.account}|${group}|`)) quoteKey = s.data
+      else quoteKey = p.ownActual(group, s.data) ?? quoteKey
     } else if (s?.type === 'at') {
       const target = typeof s.data === 'string' ? s.data : s.data?.target_user_id
       if (typeof target !== 'string') return fail('mention')

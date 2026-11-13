@@ -23,12 +23,12 @@ import { MaiClient } from '../src/maibot.ts'
 import { main } from '../src/main.ts'
 import { Store } from '../src/store.ts'
 import { blocked } from './guard.ts'
-import { A, B, BOT, HUMAN, HUMAN_LID, K, NOW_S, SELF_LID, frame, msg, setup, waitFor } from './helpers.ts'
+import { A, B, BOT, HUMAN, HUMAN_LID, K, NOW_S, SELF_LID, ext, frame, msg, setup, waitFor } from './helpers.ts'
 
 const tmp = (p: string) => mkdtempSync(join(tmpdir(), p))
 const posix = process.platform !== 'win32'
 
-test('restart: reservations, dedupe, identities and members survive; no re-post, echo repeated', async () => {
+test('restart: reservations, dedupe, identities and members survive; no re-post', async () => {
   const dir = tmp('wa-state-')
   const s1 = setup({ dir })
   await s1.emit([msg('in1', A, 'hello', { participant: HUMAN_LID, participantAlt: HUMAN })])
@@ -50,9 +50,12 @@ test('restart: reservations, dedupe, identities and members survive; no re-post,
   assert.equal(s2.wa.sends.length, 1, 'only the new frame is sent')
   assert.deepEqual(s2.wa.sends[0]!.content, { text: '@111 hi', mentions: [HUMAN] })
   assert.equal(s2.wa.sends[0]!.opts.quoted, undefined, 'quote cache is memory-only: degrades after restart')
+  // A quote of the bot's pre-restart message still maps to the MaiBot id.
+  await s2.emit([msg('in3', A, '', { message: ext('回', { stanzaId: 'OUT1', participant: BOT }) })])
+  assert.deepEqual(s2.mai.frames.at(-1).message_segment.data[0], { type: 'reply', data: 'mai-1' })
   assert.deepEqual(
-    s2.mai.frames.map(f => f.content?.echo ?? f.message_info.user_info.user_id),
-    ['mai-1', HUMAN, 'mai-3'],
+    s2.mai.frames.map(f => f.message_info.user_info.user_id),
+    [HUMAN, HUMAN],
   )
   const raw = readFileSync(join(dir, 'state.json'), 'utf8')
   for (const body of ['hello', '第一次', 'pn now', 'hi'])

@@ -39,7 +39,7 @@ async function until<T>(fn: () => Promise<T | false> | T | false, what: string):
   throw new Error('timeout: ' + what)
 }
 
-test('actual gateway: ambient, reactive quote+mention, echo, proactive push, bot quote, isolation', async t => {
+test('actual gateway: ambient, reactive quote+mention, proactive push, bot quote, isolation', async t => {
   const server = spawn('python', ['test/fixtures/server.py'], {
     stdio: ['ignore', 'ignore', 'pipe'],
     // Only what the fixture needs. The runner's other variables stay out of the child.
@@ -84,6 +84,7 @@ test('actual gateway: ambient, reactive quote+mention, echo, proactive push, bot
   const store = new Store(null, BOT, { selfLid: SELF_LID })
   const wa = fakeWa()
   let adapter!: Adapter
+  const rejects: string[] = []
   const mai = new MaiClient({
     url: GATEWAY_URL,
     token: 'test-token',
@@ -98,6 +99,9 @@ test('actual gateway: ambient, reactive quote+mention, echo, proactive push, bot
     store,
     mai,
     sleep: async () => {},
+    log: (event, f) => {
+      if (event === 'reject') rejects.push(String(f?.reason))
+    },
   })
   adapter.attach(wa)
   adapter.sendsEnabled.add(A)
@@ -133,10 +137,7 @@ test('actual gateway: ambient, reactive quote+mention, echo, proactive push, bot
     }),
   ])
   await until(() => wa.sends.length === 1, 'reactive send')
-  s = await until(async () => {
-    const o = await observed()
-    return o.echoes.length === 1 && o
-  }, 'echo')
+  s = await observed()
   assert.equal(s.received[2].message_info.user_info.user_id, HUMAN)
   assert.deepEqual(s.received[2].message_segment.data, [
     { type: 'reply', data: K(A, HUMAN, 'shared') },
@@ -150,7 +151,7 @@ test('actual gateway: ambient, reactive quote+mention, echo, proactive push, bot
     'mention keeps LID addressing of the group',
   )
   assert.equal(wa.sends[0]!.opts.quoted.key.id, 'cmd')
-  assert.deepEqual(s.echoes[0], { type: 'echo', echo: 'mai-1', actual_id: K(A, BOT, 'OUT1') })
+  assert.deepEqual(s.echoes, [], 'no message_id_echo: MaiBot would rename only its database copy')
 
   // Proactive push from MaiBot through the actual server. Only allowlisted group B receives it.
   const pushed = {
@@ -181,15 +182,15 @@ test('actual gateway: ambient, reactive quote+mention, echo, proactive push, bot
     ).sent,
     true,
   )
-  await until(async () => (await observed()).echoes.length === 3, 'echo repeat')
+  await until(() => rejects.includes('duplicate') && rejects.includes('group'), 'duplicate and blocked rejected')
   await adapter.idle()
   assert.equal(wa.sends.length, 2)
 
-  // Human quotes the bot's message: reply id equals the echoed actual id.
+  // Human quotes the bot's message: the reply id is the id MaiBot assigned to that message.
   await emit([msg('quote-bot', A, '', { ts: now(), message: ext('回鱼', { stanzaId: 'OUT1', participant: BOT }) })])
   s = await until(async () => {
     const o = await observed()
     return o.received.length === 4 && o
   }, 'bot quote')
-  assert.equal(s.received[3].message_segment.data[0].data, s.echoes[0].actual_id)
+  assert.equal(s.received[3].message_segment.data[0].data, 'mai-1')
 })
