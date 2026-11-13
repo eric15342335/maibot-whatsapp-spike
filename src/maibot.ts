@@ -1,0 +1,112 @@
+// MaiBot legacy maim_message WebSocket client with bounded reconnect backoff.
+import { WebSocket } from 'ws'
+import type { Log, MaiLink } from './adapter.ts'
+
+export type MaiClientOptions = {
+  url: string
+  token: string
+  onFrame: (data: Buffer) => void
+  onFatal?: (reason: string) => void
+  log?: Log
+  minBackoffMs?: number
+  maxBackoffMs?: number
+  connectTimeoutMs?: number
+  writeTimeoutMs?: number
+  heartbeatMs?: number
+}
+
+export class MaiClient implements MaiLink {
+  private ws: WebSocket | null = null
+  private timer: NodeJS.Timeout | null = null
+  private stopped = false
+  private attempt = 0
+  readonly o: MaiClientOptions
+  constructor(o: MaiClientOptions) {
+    this.o = o
+  }
+
+  get connected(): boolean {
+    return this.ws?.readyState === WebSocket.OPEN
+  }
+
+  start(): void {
+    this.stopped = false
+    this.open()
+  }
+
+  stop(): Promise<void> {
+    this.stopped = true
+    if (this.timer) clearTimeout(this.timer)
+    const ws = this.ws
+    this.ws = null
+    if (!ws || ws.readyState === WebSocket.CLOSED) return Promise.resolve()
+    return new Promise(r => {
+      ws.once('close', () => r())
+      ws.close(1000)
+      setTimeout(() => {
+        ws.terminate()
+        r()
+      }, 2000).unref()
+    })
+  }
+
+  /** Write one frame. A write that does not finish within the timeout drops the connection, so queues cannot stall. */
+  send(frame: object): Promise<void> {
+    const ws = this.ws
+    if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error('MaiBot not connected'))
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error('MaiBot write timed out'))
+        ws.terminate() // the close handler reconnects
+      }, this.o.writeTimeoutMs ?? 10_000)
+      ws.send(JSON.stringify(frame), e => {
+        clearTimeout(timer)
+        if (e) reject(e)
+        else resolve()
+      })
+    })
+  }
+
+  private open(): void {
+    const log = this.o.log ?? (() => {})
+    const ws = new WebSocket(this.o.url, {
+      headers: { authorization: this.o.token, platform: 'whatsapp' },
+      handshakeTimeout: this.o.connectTimeoutMs ?? 5000,
+      maxPayload: 256 * 1024,
+      followRedirects: false,
+    })
+    this.ws = ws
+    ws.on('open', () => {
+      this.attempt = 0
+      log('maibot-open')
+      // Heartbeat: a peer that stops answering pings is dropped, so the close path reconnects.
+      let alive = true
+      ws.on('pong', () => {
+        alive = true
+      })
+      const beat = setInterval(() => {
+        if (!alive) return ws.terminate()
+        alive = false
+        ws.ping()
+      }, this.o.heartbeatMs ?? 30_000).unref()
+      ws.once('close', () => clearInterval(beat))
+    })
+    ws.on('message', (data: Buffer) => this.o.onFrame(data))
+    ws.on('error', e => log('maibot-error', { message: (e as Error).message }))
+    ws.on('close', code => {
+      ws.removeAllListeners('message')
+      if (this.ws === ws) this.ws = null
+      log('maibot-close', { code })
+      if (this.stopped) return
+      if (code === 1008) {
+        this.stopped = true
+        this.o.onFatal?.('maibot-auth-rejected')
+        return
+      } // 1008: MaiBot rejected the token or bot id, so retrying will not help
+      const min = this.o.minBackoffMs ?? 1000,
+        max = this.o.maxBackoffMs ?? 30000
+      const delay = Math.min(max, min * 2 ** Math.min(this.attempt++, 10))
+      this.timer = setTimeout(() => this.open(), delay)
+    })
+  }
+}
