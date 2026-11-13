@@ -44,11 +44,11 @@ export type LiveDeps = {
 }
 
 // Files each directory may hold. Anything else means the path is shared, so the adapter refuses to chmod it.
-const AUTH_FILES = /^[^/]+\.json$/
+export const AUTH_FILES = /^[^/]+\.json$/
 const STATE_FILES = /^(state\.json(\.tmp)?|KILL)$/
 
 /** Create the directory if needed and lock it to the current user (0700, files 0600). Refuses a directory with foreign entries. */
-function secureDir(dir: string, allowed: { test(name: string): boolean }): void {
+export function secureDir(dir: string, allowed: { test(name: string): boolean }): void {
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   if (process.platform === 'win32') return
   const st = lstatSync(dir)

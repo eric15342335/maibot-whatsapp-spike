@@ -462,7 +462,7 @@ test('MaiBot client: raw token header, reconnect after drop, auth rejection is f
 })
 
 // entry point, config, logs, guard
-test('entry point refuses without --live, bad config, or missing acknowledgement before any network', async () => {
+test('entry point refuses without --live or --list-groups, bad config, or missing acknowledgement before any network', async () => {
   const dir = tmp('wa-main-')
   const err = process.stderr.write
   const lines: string[] = []
@@ -475,6 +475,8 @@ test('entry point refuses without --live, bad config, or missing acknowledgement
     assert.equal(await main(['--live'], { ...liveEnv(dir), MAIBOT_URL: 'ws://203.0.113.5:8001/maim/x/ws' }), 78)
     assert.equal(await main(['--live'], liveEnv(dir)), 78)
     assert.equal(await main(['--live'], { ...liveEnv(dir), WA_LIVE_ACK: 'yes' }), 78, 'only the exact phrase counts')
+    assert.equal(await main(['--list-groups'], liveEnv(dir)), 78, 'listing groups also needs the acknowledgement')
+    assert.equal(await main(['--list-groups'], { ...liveEnv(dir), WA_LIVE_ACK: LIVE_ACK, WA_AUTH_DIR: 'rel' }), 78)
   } finally {
     process.stderr.write = err
   }
