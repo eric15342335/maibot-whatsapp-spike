@@ -1,0 +1,10 @@
+node_modules
+.git
+.stryker-tmp
+logs
+data
+deploy
+docs
+test
+*.md
+.env*
