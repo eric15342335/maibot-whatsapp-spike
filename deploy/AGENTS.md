@@ -45,7 +45,7 @@ Adapter log lines are JSON. Events that matter:
 | Event | Meaning |
 | --- | --- |
 | `whatsapp-open` | connected; `groups` = allowlisted groups the bot is in |
-| `inbound` / `sent` | message to MaiBot / reply posted |
+| `inbound` / `sent` | message to MaiBot / reply posted. `sent` and `sent-late` also carry `latency_ms` and `queue_ms` (see below) |
 | `drop`, `reject` | message ignored or reply refused; `reason` says why |
 | `send-uncertain` | WhatsApp did not confirm a send. `reason=send timeout` may still resolve into `sent-late` or `send-failed-late`; other reasons are final and never retried |
 | `sent-late` | a send that had timed out was confirmed later; the real id is recorded and it is not retried |
@@ -57,6 +57,14 @@ Adapter log lines are JSON. Events that matter:
 | `stopping` | process exiting; `reason` says why (`logged-out` means pair again) |
 | `shutdown-drain` | normal stop (SIGTERM or SIGINT) only: queued replies had up to 30 s to go out before WhatsApp closed. `left` is how many were still queued, `waited_ms` how long the wait took. `left` above 0 means those replies were lost (they log as rejected) |
 | `whatsapp-restricted` | WhatsApp is limiting the account; sends paused |
+
+Reply latency: `latency_ms` is whole milliseconds from the MaiBot frame time (`message_info.time`, so it includes MaiBot's thinking time) to the moment WhatsApp confirmed the send. `queue_ms` is from the frame reaching the adapter to that moment, so it is the adapter's own share (chat queue, pacing, WhatsApp). Both are integers, never negative, and numbers only. On `sent-late` they reflect the late confirmation. A retry counts from the original frame. Median and p90 of the last 5000 log lines:
+
+```bash
+deploy/wa.sh logs adapter 5000 | grep '"event":"sent"' | grep -o '"latency_ms":[0-9]*' | cut -d: -f2 | sort -n | awk '{a[NR]=$1} END{print "n="NR, "median="a[int((NR+1)/2)], "p90="a[int(NR*0.9+0.99)]}'
+```
+
+Use `queue_ms` in the `grep -o` to measure the adapter alone. Replies sent before this field existed are skipped.
 
 MaiBot logs are Chinese. `检测到新的@消息` means it saw a mention, `工具=wait` means it chose not to reply yet, and `Traceback` or `错误` means an error.
 

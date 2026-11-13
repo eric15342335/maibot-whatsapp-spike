@@ -308,7 +308,8 @@ export class Adapter {
   /** Queue a frame received from MaiBot. Returns false if the queue is full. */
   onFrame(raw: unknown): boolean {
     const key = chatQueueKey(raw)
-    if (this.#outQ.push(key, () => this.deliver(raw))) return true
+    const arrived = this.#now()
+    if (this.#outQ.push(key, () => this.deliver(raw, arrived))) return true
     this.dropped.queue++
     this.#log('drop', { reason: 'queue-full' })
     return false
@@ -441,7 +442,7 @@ export class Adapter {
   }
 
   // outbound
-  async deliver(raw: unknown): Promise<void> {
+  async deliver(raw: unknown, arrived: number = this.#now()): Promise<void> {
     const reject = (reason: string) => {
       this.#log('reject', { reason })
     }
@@ -460,7 +461,7 @@ export class Adapter {
       if (parsed.reason !== 'custom') reject(parsed.reason)
       return
     }
-    const plan = parsed.value
+    const plan: Planned = { ...parsed.value, arrived }
     const why = this.#blocked(plan)
     if (why) return reject(why)
     const quoted = plan.quoteKey ? this.#quotes.get(plan.quoteKey) : undefined // unknown or expired quote: send as plain text
@@ -484,7 +485,7 @@ export class Adapter {
    * instead of reject, and a timeout on it is never watched, so a frame is retried at most once.
    */
   async #transmit(
-    plan: SendPlan,
+    plan: Planned,
     rkey: string,
     quoted: WAMessage | undefined,
     qkey: string,
@@ -529,8 +530,18 @@ export class Adapter {
       group: where,
       mentions: plan.mentions.length,
       quoted: !!quoted,
+      ...this.#timing(plan),
       ...(retry ? { retry: true } : {}),
     })
+  }
+
+  /** Reply latency for the log: whole milliseconds, never negative. latency_ms runs from MaiBot's frame time, queue_ms from arrival here. */
+  #timing(plan: Planned): { latency_ms: number; queue_ms: number } {
+    const now = this.#now()
+    return {
+      latency_ms: Math.max(0, Math.round(now - plan.time * 1000)),
+      queue_ms: Math.max(0, Math.round(now - plan.arrived)),
+    }
   }
 
   /** Record a confirmed send: store state, quote cache and own-message cache. False when WhatsApp gave no usable id. */
@@ -555,7 +566,7 @@ export class Adapter {
    */
   #watchLate(
     sending: Promise<WAMessage | undefined>,
-    plan: SendPlan,
+    plan: Planned,
     rkey: string,
     quoted: WAMessage | undefined,
     qkey: string,
@@ -586,7 +597,7 @@ export class Adapter {
         this.#log('send-uncertain', { group: where, reason: 'late-no-confirmed-id' })
         return
       }
-      this.#log('sent-late', { group: where, mentions: plan.mentions.length, quoted: !!quoted })
+      this.#log('sent-late', { group: where, mentions: plan.mentions.length, quoted: !!quoted, ...this.#timing(plan) })
     }
     settle().catch(e => this.#log('error', { message: errMessage(e) }))
   }
@@ -598,7 +609,7 @@ export class Adapter {
    * send never posted, so a reconnected socket is as good as the old one. With no socket attached (closed or
    * stopped) nothing is retried.
    */
-  #retryLate(plan: SendPlan, rkey: string, quoted: WAMessage | undefined, qkey: string): void {
+  #retryLate(plan: Planned, rkey: string, quoted: WAMessage | undefined, qkey: string): void {
     const { store } = this.#o
     const skip = (reason: string) => this.#log('send-retry-skipped', { reason })
     const check = (): string | undefined => {
@@ -631,6 +642,9 @@ export class Adapter {
     this.#log('send-uncertain', { group, reason })
   }
 }
+
+/** A parsed reply plus the time (ms) the frame reached the adapter. */
+type Planned = SendPlan & { arrived: number }
 
 /** Queue key for a frame: the destination chat. Frames that name no chat share one queue and are rejected there. */
 function chatQueueKey(raw: unknown): string {

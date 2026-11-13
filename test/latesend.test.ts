@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { A, BOT, K, SELF_LID, frame, msg, setup, waitFor } from './helpers.ts'
+import { A, BOT, K, NOW, NOW_S, SELF_LID, frame, msg, setup, waitFor } from './helpers.ts'
 import { Store } from '../src/store.ts'
 
 type Deferred = { resolve: (m: any) => void; reject: (e: Error) => void }
@@ -60,7 +60,9 @@ test('hang then succeed: real id recorded, no retry, later quote resolves', asyn
   await a.idle()
   assert.equal(store.outbound(`${A}|late-1`)?.actual, K(A, BOT, 'LATE1'))
   assert.equal(h.calls(), 1)
-  assert.deepEqual(events(logs, 'sent-late'), [{ event: 'sent-late', group: A, mentions: 0, quoted: false }])
+  assert.deepEqual(events(logs, 'sent-late'), [
+    { event: 'sent-late', group: A, mentions: 0, quoted: false, latency_ms: 0, queue_ms: 0 },
+  ])
   assert.equal(events(logs, 'send-retry').length, 0)
   assert.ok(!JSON.stringify(logs).includes('secret body'))
   // MaiBot quotes it by its own id, and a human quotes it on WhatsApp.
@@ -207,4 +209,45 @@ test('the retried flag survives a state reload', () => {
   st.setOutbound('k', 'uncertain')
   st.save()
   assert.equal(new Store(dir, BOT).outbound('k')?.retried, true)
+})
+
+// Reply latency fields: whole milliseconds, numbers only.
+test('sent carries latency_ms and queue_ms from the frame time and the arrival time', async () => {
+  let t = NOW
+  const { out, logs, wa } = setup({ now: () => t })
+  const fr = frame('lat-1', A, [{ type: 'text', data: 'secret body' }], { time: NOW_S - 12.5 })
+  const real = wa.sendMessage
+  wa.sendMessage = async (g: string, content: any, opts?: any) => {
+    t += 800 // WhatsApp takes 0.8 s to confirm
+    return real(g, content, opts)
+  }
+  await out(fr)
+  const s = events(logs, 'sent')[0]!
+  assert.equal(s.latency_ms, 13300)
+  assert.equal(s.queue_ms, 800)
+  assert.ok(!('since_inbound_ms' in s))
+  for (const [k, v] of Object.entries(s)) if (k !== 'event' && k !== 'group') assert.notEqual(typeof v, 'string', k)
+  for (const [k, v] of Object.entries(s)) if (k.endsWith('_ms')) assert.ok(Number.isInteger(v) && (v as number) >= 0)
+})
+
+test('latency fields clamp at 0 when the frame time is ahead of the clock', async () => {
+  const { out, logs } = setup()
+  await out(frame('lat-2', A, [{ type: 'text', data: 'hi' }], { time: NOW_S + 3 }))
+  const s = events(logs, 'sent')[0]!
+  assert.equal(s.latency_ms, 0)
+  assert.equal(s.queue_ms, 0)
+})
+
+test('sent-late reflects the late confirmation time', async () => {
+  let t = NOW
+  const { wa, out, store, logs } = setup({ sendTimeoutMs: 20, now: () => t })
+  const h = hangFirst(wa)
+  await out(frame('lat-3', A, [{ type: 'text', data: 'hi' }], { time: NOW_S - 2 }))
+  t += 60_000
+  h.d.resolve(msg('LATE3', A, 'hi', { fromMe: true, participant: BOT }))
+  await waitFor(() => store.outbound(`${A}|lat-3`)?.status === 'sent', 'late sent')
+  const s = events(logs, 'sent-late')[0]!
+  assert.equal(s.latency_ms, 62_000)
+  assert.equal(s.queue_ms, 60_000)
+  assert.ok(!JSON.stringify(logs).includes('hi"'))
 })

@@ -79,7 +79,7 @@ test('a private reply goes to the jid the person wrote from, quotes work both wa
   assert.equal(wa.sends[0]!.opts.quoted.key.id, 'd1')
   assert.deepEqual(
     logs.filter(l => l.event === 'sent'),
-    [{ event: 'sent', group: 'private', mentions: 0, quoted: true }],
+    [{ event: 'sent', group: 'private', mentions: 0, quoted: true, latency_ms: 0, queue_ms: 0 }],
   )
   // The person quotes the bot's DM. The quote maps to MaiBot's id for it. remoteJid is the LID chat here.
   await emit([
