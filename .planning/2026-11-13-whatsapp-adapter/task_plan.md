@@ -6,11 +6,11 @@ Typed Node/TS adapter + offline acceptance tests per CLAUDE_IMPLEMENTATION_PLAN.
 
 ## Next Step
 
-Triage Codex review findings in logs/reviews/, fix confirmed ones, rerun check + core gate + Stryker.
+Operator: first live pilot on a dedicated number and consenting test group (README, Live pilot).
 
 ## Current Phase
 
-Phase 5
+Done
 
 ## Phases
 
@@ -48,7 +48,7 @@ Phase 5
 - [x] README, .env.example, .gitignore; secrets/PII scan clean
 - [x] Codex reviews: 22 done, triaged in findings.md
 - [x] Fix confirmed findings; rerun everything
-- [ ] Final report
+- [x] Final report
 - **Status:** in_progress
 
 ## Decisions Made

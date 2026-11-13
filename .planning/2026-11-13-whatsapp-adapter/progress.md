@@ -31,10 +31,15 @@
     mixed batches, missing participant, default-closed send gate.
 - Rejected review findings (with reason) are recorded in findings.md.
 
-## Test Results
+## Test Results (final, images rebuilt from digests + uv.lock)
 
 | Test | Command | Status |
 |------|---------|--------|
-| Node suite | `bun run check` (maibot-wa-test) | 56/56 pass, lint clean |
-| Core gate | `python -m pytest -q test/core` (maibot-wa-core) | 4/4 pass (rerun pending after fixes) |
-| Stryker | `bun run mutate` | 80.32% (run 2) |
+| Node suite | `bun run check` (maibot-wa-test) | 66/66 pass; oxfmt, oxlint, tsc, knip clean |
+| Core gate | `python -m pytest -q test/core` (maibot-wa-core) | 4/4 pass |
+| Upstream gateway | `pytest pytests/host/test_maim_gateway.py` | 2/2 pass |
+| Python lint | ruff check/format, mypy strict, pylint, pyscn | clean, pylint 10.00/10 |
+| Stryker | `bun run mutate` | 80.32% (run 2, before review fixes). Final rerun stopped (~30 min); not chased per user |
+| Secrets/PII scan | grep over tracked files | clean |
+
+Repo: git initialised on main, 17 Conventional Commits. Working tree LF only (.gitattributes).
