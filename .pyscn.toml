@@ -1,0 +1,5 @@
+# pyscn settings. The default config skips test_*.py, but all Python here is test code, so include it.
+[analysis]
+recursive = true
+include_patterns = ["**/*.py"]
+exclude_patterns = ["**/__pycache__/*", "**/node_modules/**", ".stryker-tmp/**"]

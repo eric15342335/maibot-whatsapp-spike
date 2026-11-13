@@ -1,0 +1,184 @@
+# Python side of the offline tests: the e2e gateway fixture (test/fixtures) and the core gate (test/core).
+# Not a package. Install with `uv sync --frozen` (e2e) or `uv sync --frozen --group core --group lint` (core gate + lint).
+[project]
+name = "maibot-whatsapp-adapter-tests"
+version = "0"
+requires-python = ">=3.12,<3.13"
+# What the e2e fixture needs to import the pinned MaiBot gateway, IPC and maim_message.
+dependencies = [
+  "maim-message==0.6.8",
+  "fastapi",
+  "uvicorn",
+  "aiohttp",
+  "yarl",
+  "pydantic",
+  "pydantic-settings",
+  "sqlmodel",
+  "structlog",
+  "rich",
+  "tomlkit",
+  "jieba",
+  "pypinyin",
+  "Babel",
+  "msgpack",
+  "cryptography",
+  "colorama",
+  "watchfiles",
+  "python-dotenv",
+  "opentelemetry-api",
+  "pytest",
+  "pytest-asyncio",
+]
+
+[dependency-groups]
+# MaiBot requirements.txt at commit 03347c9b8f6fa2208e763da3cd4713db22af87bf (pywebview is Windows-only, left out).
+# Update together with MAIBOT_COMMIT in Dockerfile.test.
+core = [
+  "ahocorasick-rs>=1.0.3",
+  "aiohttp>=3.14.3",
+  "Babel>=2.17.0",
+  "certifi",
+  "colorama>=0.4.6",
+  "cryptography>=50.0.0",
+  "faiss-cpu>=1.11.0",
+  "fastapi>=0.116.0",
+  "google-genai>=1.39.1",
+  "httpx[socks]",
+  "idna>=3.15",
+  "imageio-ffmpeg>=0.6,<1",
+  "jieba>=0.42.1",
+  "json-repair>=0.60.1,<0.61",
+  "jsonschema>=4.26.0,<5",
+  "maibot-dashboard==1.10.3",
+  "maibot-plugin-sdk>=2.22.1",
+  "maim-message==0.6.8",
+  "mcp>=1.28.1,<2",
+  "msgpack>=1.2.1",
+  "numpy>=2.2.6",
+  "openai>=1.95.0",
+  "packaging>=24",
+  "pandas>=2.3.1",
+  "pillow>=12.3.0",
+  "playwright==1.58.0",
+  "prompt-toolkit>=3.0.52",
+  "pyarrow>=20.0.0",
+  "pyasn1>=0.6.4",
+  "pycryptodome>=3.20,<4",
+  "pydantic-settings>=2.14.2",
+  "pydantic>=2.11.7",
+  "pyjwt>=2.13.0",
+  "pypinyin>=0.54.0",
+  "python-multipart>=0.0.31",
+  "qrcode>=8,<9",
+  "rapidfuzz",
+  "rich>=14.0.0",
+  "rlottie-python>=1.3.7,<2",
+  "scipy>=1.7.0",
+  "sqlalchemy>=2.0.40",
+  "sqlmodel>=0.0.24",
+  "starlette>=1.3.1,<1.4",
+  "structlog>=25.4.0",
+  "tomlkit>=0.13.3",
+  "typing-extensions",
+  "urllib3>=2.7.0",
+  "uvicorn>=0.35.0",
+  "watchfiles>=1.1.1",
+]
+lint = ["ruff==0.17.4", "mypy==2.4.1", "pylint==4.1.3", "pyscn==1.33.1"]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux'"]
+# MaiBot's own pins also bound the e2e set, so both installs agree.
+constraint-dependencies = [
+  "ahocorasick-rs>=1.0.3",
+  "aiohttp>=3.14.3",
+  "Babel>=2.17.0",
+  "certifi",
+  "colorama>=0.4.6",
+  "cryptography>=50.0.0",
+  "faiss-cpu>=1.11.0",
+  "fastapi>=0.116.0",
+  "google-genai>=1.39.1",
+  "httpx[socks]",
+  "idna>=3.15",
+  "imageio-ffmpeg>=0.6,<1",
+  "jieba>=0.42.1",
+  "json-repair>=0.60.1,<0.61",
+  "jsonschema>=4.26.0,<5",
+  "maibot-dashboard==1.10.3",
+  "maibot-plugin-sdk>=2.22.1",
+  "maim-message==0.6.8",
+  "mcp>=1.28.1,<2",
+  "msgpack>=1.2.1",
+  "numpy>=2.2.6",
+  "openai>=1.95.0",
+  "packaging>=24",
+  "pandas>=2.3.1",
+  "pillow>=12.3.0",
+  "playwright==1.58.0",
+  "prompt-toolkit>=3.0.52",
+  "pyarrow>=20.0.0",
+  "pyasn1>=0.6.4",
+  "pycryptodome>=3.20,<4",
+  "pydantic-settings>=2.14.2",
+  "pydantic>=2.11.7",
+  "pyjwt>=2.13.0",
+  "pypinyin>=0.54.0",
+  "python-multipart>=0.0.31",
+  "qrcode>=8,<9",
+  "rapidfuzz",
+  "rich>=14.0.0",
+  "rlottie-python>=1.3.7,<2",
+  "scipy>=1.7.0",
+  "sqlalchemy>=2.0.40",
+  "sqlmodel>=0.0.24",
+  "starlette>=1.3.1,<1.4",
+  "structlog>=25.4.0",
+  "tomlkit>=0.13.3",
+  "typing-extensions",
+  "urllib3>=2.7.0",
+  "uvicorn>=0.35.0",
+  "watchfiles>=1.1.1",
+]
+# Dependencies must be at least 7 days old. MaiBot's two first-party exact pins are newer, so they are exempt.
+exclude-newer = "2026-11-06T23:59:59Z"
+exclude-newer-package = { maibot-dashboard = "2026-11-13T00:00:00Z", maibot-plugin-sdk = "2026-11-13T00:00:00Z" }
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+src = ["test"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "PL", "PT", "ASYNC", "S"]
+ignore = ["S101", "PLR2004", "S603", "S607"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["src"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unused_ignores = true
+explicit_package_bases = true
+mypy_path = "test/fixtures"
+
+[[tool.mypy.overrides]]
+module = ["src.*"]
+follow_imports = "silent"
+
+[[tool.mypy.overrides]]
+module = ["maim_message", "maim_message.*"]
+ignore_missing_imports = true
+
+[tool.pylint.main]
+py-version = "3.12"
+max-line-length = 120
+
+[tool.pylint."messages control"]
+disable = ["missing-module-docstring", "missing-function-docstring", "missing-class-docstring", "import-error", "redefined-outer-name", "too-few-public-methods"]
+
+[tool.pytest.ini_options]
+pythonpath = ["test/fixtures"]
+asyncio_default_fixture_loop_scope = "function"
