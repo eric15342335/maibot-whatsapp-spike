@@ -31,7 +31,7 @@ Everything goes through `deploy/wa.sh`. Run `deploy/wa.sh help` for the command 
 | MaiBot WebUI | http://127.0.0.1:18001 |
 | LLM | on the host; containers reach it at `host.docker.internal` |
 
-Secrets file keys: `WA_BOT_JID`, `WA_GROUPS` (comma-separated), `MAIBOT_URL` (set by `configure`), `MAIBOT_TOKEN`, `WA_LIVE_ACK`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_REASONING_EFFORT` (`none` drops the parameter), `BOT_NICKNAME`.
+Secrets file keys: `WA_BOT_JID`, `WA_GROUPS` (comma-separated), `MAIBOT_URL` (set by `configure`), `MAIBOT_TOKEN`, `WA_LIVE_ACK`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_REASONING_EFFORT` (`none` drops the parameter), `BOT_NICKNAME`, `BOT_MAX_CONTEXT` (group history messages the planner sees, default 200).
 
 ## Reading logs
 

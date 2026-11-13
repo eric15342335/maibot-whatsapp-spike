@@ -44,6 +44,7 @@ LLM_API_KEY=x
 LLM_MODEL=deepseek-v4-flash-0731-w8a8
 LLM_REASONING_EFFORT=max
 BOT_NICKNAME=大肥鱼
+BOT_MAX_CONTEXT=200
 EOF
     chmod 600 "$f"
     local p="$f"; command -v cygpath >/dev/null && p=$(cygpath -m "$f")
@@ -77,7 +78,7 @@ cmd_configure() {
   docker compose cp configure_maibot.py maibot:/tmp/configure_maibot.py >/dev/null 2>&1
   local out id
   out=$(docker compose exec -T -e MAIBOT_TOKEN -e WA_BOT_JID -e LLM_BASE_URL -e LLM_API_KEY -e LLM_MODEL \
-    -e LLM_REASONING_EFFORT -e BOT_NICKNAME maibot /MaiMBot/.venv/bin/python /tmp/configure_maibot.py)
+    -e LLM_REASONING_EFFORT -e BOT_NICKNAME -e BOT_MAX_CONTEXT maibot /MaiMBot/.venv/bin/python /tmp/configure_maibot.py)
   id=${out#bot_id=}
   set_var MAIBOT_URL "ws://127.0.0.1:8001/maim/$id/ws"
   say "MaiBot configured (bot $id). Restarting MaiBot to apply."

@@ -1,7 +1,7 @@
 """Point MaiBot at the LLM and the WhatsApp adapter. Runs inside the maibot container (wa.sh configure).
 
 All values come from the environment, so secrets never appear on a command line. Safe to run again.
-Required: MAIBOT_TOKEN. Optional: WA_BOT_JID, LLM_BASE_URL, LLM_API_KEY, LLM_MODEL, LLM_REASONING_EFFORT, BOT_NICKNAME.
+Required: MAIBOT_TOKEN. Optional: WA_BOT_JID, LLM_BASE_URL, LLM_API_KEY, LLM_MODEL, LLM_REASONING_EFFORT, BOT_NICKNAME, BOT_MAX_CONTEXT.
 """
 
 import os
@@ -11,7 +11,9 @@ import tomlkit
 
 ROOT = Path("/MaiMBot")
 MODEL = "local-llm"
-TASKS = {"replyer": 600.0, "planner": 600.0, "utils": 300.0}  # task name: hard timeout in seconds
+# task name: (max output tokens, hard timeout in seconds). Reasoning counts toward max_tokens on vLLM.
+# Measured 2026-11-13: utils hit 8192 on 19% of calls (person fact writeback); output runs about 57 tokens/s.
+TASKS = {"replyer": (16384, 600.0), "planner": (32768, 900.0), "utils": (32768, 900.0), "learner": (16384, 600.0)}
 
 
 def env(name: str, default: str) -> str:
@@ -33,7 +35,7 @@ def catalog(doc) -> None:
             "api_key": env("LLM_API_KEY", "x"),
             "auth_type": "bearer",
             "max_retry": 2,
-            "timeout": 600,
+            "timeout": 900,
             "retry_interval": 5,
         }
     )
@@ -63,13 +65,18 @@ def catalog(doc) -> None:
 
 
 def tasks(doc) -> None:
-    for name, timeout in TASKS.items():
-        doc["model_task_config"][name]["model_list"] = [MODEL]
-        doc["model_task_config"][name]["hard_timeout"] = timeout
+    for name, (max_tokens, timeout) in TASKS.items():
+        task = doc["model_task_config"][name]
+        if name != "learner":  # learner falls back to the utils models when its list is empty
+            task["model_list"] = [MODEL]
+        task["max_tokens"] = max_tokens
+        task["hard_timeout"] = timeout
 
 
 def bot(doc) -> None:
     doc["bot"]["nickname"] = env("BOT_NICKNAME", "大肥鱼")
+    # Group history the planner sees. Planner latency tracks output tokens, not prompt size (see deploy/AGENTS.md).
+    doc["chat"]["max_context_size"] = int(env("BOT_MAX_CONTEXT", "200"))
     jid = os.environ.get("WA_BOT_JID", "")
     if jid.endswith("@s.whatsapp.net") and jid[0].isdigit():
         doc["bot"]["platforms"] = [f"whatsapp:{jid}"]
