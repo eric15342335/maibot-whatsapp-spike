@@ -32,7 +32,7 @@ Everything goes through `deploy/wa.sh`. Run `deploy/wa.sh help` for the command 
 | MaiBot WebUI | http://127.0.0.1:18001 |
 | LLM | on the host; containers reach it at `host.docker.internal` |
 
-Secrets file keys: `WA_BOT_JID`, `WA_GROUPS` (comma-separated), `MAIBOT_URL` (set by `configure`), `MAIBOT_TOKEN`, `WA_LIVE_ACK`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_REASONING_EFFORT` (`none` drops the parameter), `BOT_NICKNAME`, `BOT_MAX_CONTEXT` (chat history messages the planner sees, default 200), `WA_SEND_MAX_PER_MIN` (sends per minute across all chats, 1 to 30), `WA_PRIVATE_CHATS` (`1` lets anyone DM the bot and get replies; the bot can only reply to people who messaged it first).
+Secrets file keys: `WA_BOT_JID`, `WA_GROUPS` (comma-separated), `MAIBOT_URL` (set by `configure`), `MAIBOT_TOKEN`, `WA_LIVE_ACK`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_REASONING_EFFORT` (`none` drops the parameter), `BOT_NICKNAME`, `BOT_MAX_CONTEXT` (chat history messages the planner sees, default 200), `BOT_CLEAR_USERS` (comma-separated WhatsApp ids, such as `85291234567@s.whatsapp.net`, that may send `/clear` to reset the bot's short-term context in a chat; others get 你没有权限使用此命令), `WA_SEND_MAX_PER_MIN` (sends per minute across all chats, 1 to 30), `WA_PRIVATE_CHATS` (`1` lets anyone DM the bot and get replies; the bot can only reply to people who messaged it first).
 
 ## Reading logs
 

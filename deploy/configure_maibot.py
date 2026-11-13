@@ -2,7 +2,8 @@
 
 All values come from the environment, so secrets never appear on a command line. Safe to run again.
 Required: MAIBOT_TOKEN.
-Optional: WA_BOT_JID, LLM_BASE_URL, LLM_API_KEY, LLM_MODEL, LLM_REASONING_EFFORT, BOT_NICKNAME, BOT_MAX_CONTEXT.
+Optional: WA_BOT_JID, LLM_BASE_URL, LLM_API_KEY, LLM_MODEL, LLM_REASONING_EFFORT, BOT_NICKNAME, BOT_MAX_CONTEXT,
+BOT_CLEAR_USERS.
 """
 
 import os
@@ -89,6 +90,9 @@ def bot(doc) -> None:
     doc["maim_message"]["enabled"] = True
     doc["maim_message"]["auth_token"] = [os.environ["MAIBOT_TOKEN"]]
     doc["telemetry"]["enable"] = False
+    # WhatsApp ids (comma-separated) allowed to send /clear, which resets the bot's short-term context in that chat.
+    users = [f"whatsapp:{j.strip()}" for j in os.environ.get("BOT_CLEAR_USERS", "").split(",") if j.strip()]
+    doc["plugin"]["command_permissions"] = {"core.clear": {"allow_users": users, "allow_chats": []}}
 
 
 (bot_dir,) = (ROOT / "bots").iterdir()
