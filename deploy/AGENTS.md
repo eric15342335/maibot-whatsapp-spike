@@ -27,11 +27,12 @@ Everything goes through `deploy/wa.sh`. Run `deploy/wa.sh help` for the command 
 | --- | --- |
 | Secrets and settings | path in `deploy/.env` (default `~/.maibot-wa/adapter.env`); keys listed below |
 | WhatsApp session, adapter state | Docker volumes `maibot-wa_wa-auth`, `maibot-wa_wa-state` |
+| MaiBot patches | `deploy/maibot_patches.py`, applied by `Dockerfile.maibot` (image `maibot-core:03347c9-wa`) and by the core gate's `conftest.py` |
 | MaiBot config | volume `maibot-wa_maibot-bots`, file `/MaiMBot/bots/<id>/config/bot_config.toml`; models in `/MaiMBot/host/model_catalog.toml` |
 | MaiBot WebUI | http://127.0.0.1:18001 |
 | LLM | on the host; containers reach it at `host.docker.internal` |
 
-Secrets file keys: `WA_BOT_JID`, `WA_GROUPS` (comma-separated), `MAIBOT_URL` (set by `configure`), `MAIBOT_TOKEN`, `WA_LIVE_ACK`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_REASONING_EFFORT` (`none` drops the parameter), `BOT_NICKNAME`, `BOT_MAX_CONTEXT` (chat history messages the planner sees, default 200), `WA_PRIVATE_CHATS` (`1` lets anyone DM the bot and get replies; the bot can only reply to people who messaged it first).
+Secrets file keys: `WA_BOT_JID`, `WA_GROUPS` (comma-separated), `MAIBOT_URL` (set by `configure`), `MAIBOT_TOKEN`, `WA_LIVE_ACK`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_REASONING_EFFORT` (`none` drops the parameter), `BOT_NICKNAME`, `BOT_MAX_CONTEXT` (chat history messages the planner sees, default 200), `WA_SEND_MAX_PER_MIN` (sends per minute across all chats, 1 to 30), `WA_PRIVATE_CHATS` (`1` lets anyone DM the bot and get replies; the bot can only reply to people who messaged it first).
 
 ## Reading logs
 
@@ -59,7 +60,8 @@ MaiBot logs are Chinese. `检测到新的@消息` means it saw a mention, `工�
 
 - `host.docker.internal` must not be added with `extra_hosts: host-gateway` on Docker Desktop: that adds an IPv6 entry the LLM client tries first and fails.
 - Building MaiBot from a Windows git checkout needs `core.autocrlf=false`, or its entrypoint fails with "no such file or directory". `wa.sh build` handles this.
-- `未找到要回复的目标消息` in MaiBot's WebUI means the model called `reply` with a msg_id that is not in its context (for example `待定`, `last`, or a mis-copied alias). The prompt shows the right id; the model usually gets it on the next round. This is the model, not the adapter. If the id looks like `wa1|...`, it is an adapter bug.
+- The model often calls `reply` with a msg_id that is not in its context (made-up aliases like `m4jqqga`, or `待定`, `last`). Measured 2026-11-13: 19 of 114 reply calls. MaiBot runs with a local patch (`deploy/maibot_patches.py`, built by `Dockerfile.maibot`) that sends such replies to the newest user message instead of failing. MaiBot logs `reply 的 msg_id 不在上下文中` when it does. `未找到要回复的目标消息` now only appears when the chat has no user message at all. If the id looks like `wa1|...`, it is an adapter bug.
+- The send cap (`WA_SEND_MAX_PER_MIN`, default 6, now 30) is shared by all chats. A `reject` with `rate-cap` is a lost reply. It is not queued or retried.
 - `configure` restarts MaiBot, which replaces the network the adapter shares. It restarts the adapter too when the adapter was running. After any other MaiBot restart, run `wa.sh restart`, or the adapter logs `ECONNREFUSED 127.0.0.1:8001` forever.
 - `configure` removes MaiBot's default content-avoidance line (`请不要输出违法违规内容...`) from the chat prompts, at the operator's request.
 - The adapter does not restart by itself. That is deliberate: a logged-out session should stay down until someone looks.

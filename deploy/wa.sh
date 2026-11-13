@@ -68,8 +68,8 @@ cmd_build() {
     git -C "$tmp/src" -c core.autocrlf=false archive --format=tar "$MAIBOT_COMMIT" | docker build -q -t "$MAIBOT_IMAGE" -
     rm -rf "$tmp"
   fi
-  say "building adapter image"
-  docker compose build -q adapter
+  say "building patched MaiBot and adapter images"
+  docker compose build -q maibot adapter
 }
 
 cmd_configure() {

@@ -4,7 +4,10 @@ name: maibot-wa
 
 services:
   maibot:
-    image: maibot-core:03347c9 # built from MaiBot commit 03347c9 with its own Dockerfile
+    image: maibot-core:03347c9-wa # MaiBot commit 03347c9 plus deploy/maibot_patches.py
+    build:
+      context: .
+      dockerfile: Dockerfile.maibot
     environment:
       - TZ=${TZ:-UTC}
       - MAIBOT_LEGACY_0X_UPGRADE_CONFIRMED=1

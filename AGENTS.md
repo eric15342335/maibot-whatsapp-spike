@@ -8,6 +8,7 @@ WhatsApp group adapter for MaiBot (TypeScript, Baileys). Human docs: `README.md`
 | --- | --- | --- |
 | Operate the live bot (logs, status, groups, start, stop) | `deploy/AGENTS.md` | `deploy/wa.sh help` |
 | Change adapter code | `src/` (layout table in `README.md`) | test command below |
+| Change MaiBot behavior | `deploy/maibot_patches.py` (exact-match edits of the pinned source) | core gate; tests in `test/core/` |
 
 ## Test (offline, about 1 minute, Docker)
 

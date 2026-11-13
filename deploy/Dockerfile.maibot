@@ -1,0 +1,4 @@
+# MaiBot as deployed: the image built from the pinned commit (wa.sh build), plus the local patches in maibot_patches.py.
+FROM maibot-core:03347c9
+COPY maibot_patches.py /tmp/maibot_patches.py
+RUN /MaiMBot/.venv/bin/python /tmp/maibot_patches.py /MaiMBot && rm /tmp/maibot_patches.py

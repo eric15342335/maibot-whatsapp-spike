@@ -66,7 +66,7 @@ Lock files: `bun.lock` for Node, `uv.lock` for Python. In `pyproject.toml`, the 
 | `test/core/` | Core gate |
 | `test/fixtures/server.py` | Test-only MaiBot gateway with a fake brain. Do not deploy it |
 | `docs/notes.md` | MaiBot and Baileys contracts the adapter relies on, and the code review log |
-| `deploy/` | Docker pilot: `compose.yml`, `wa.sh` control script, `AGENTS.md` for AI agents |
+| `deploy/` | Docker pilot: `compose.yml`, `wa.sh` control script, `AGENTS.md` for AI agents, `maibot_patches.py` local MaiBot fixes |
 
 ## Configuration
 
