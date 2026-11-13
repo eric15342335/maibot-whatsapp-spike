@@ -1,0 +1,345 @@
+// Table-driven checks for the pure modules. Each case pins one boundary that a mutation run showed was untested.
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { WAMessage } from 'baileys'
+import { ConfigError, DEFAULT_LIMITS, loadConfig } from '../src/config.ts'
+import { Store } from '../src/store.ts'
+import { inboundFrame, inboundSegments, parseOutbound, readText, type OutboundPolicy } from '../src/translate.ts'
+import { A, B, BOT, HUMAN, HUMAN_LID, K, NOW, NOW_S, OTHER, frame } from './helpers.ts'
+
+// config
+
+const BASE = {
+  WA_BOT_JID: BOT,
+  WA_GROUPS: A,
+  MAIBOT_URL: `ws://127.0.0.1:8000/maim/${'a'.repeat(32)}/ws`,
+  MAIBOT_TOKEN: 'secret-token-1',
+  WA_AUTH_DIR: '/srv/wa/auth',
+  WA_STATE_DIR: '/srv/wa/state',
+}
+const URL_OK = (host: string, port: number) => `ws://${host}:${port}/maim/${'a'.repeat(32)}/ws`
+
+test('config: valid env loads with defaults and a kill file under the state dir', () => {
+  const c = loadConfig({ ...BASE, WA_GROUPS: ` ${A} , ${B} ,` })
+  assert.deepEqual(c.groups, [A, B])
+  assert.equal(c.killFile, join('/srv/wa/state', 'KILL'))
+  assert.equal(c.botLid, undefined)
+  assert.equal(c.maxAgeSec, DEFAULT_LIMITS.maxAgeSec)
+  assert.equal(loadConfig({ ...BASE, WA_KILL_FILE: '/x/STOP' }).killFile, '/x/STOP')
+  assert.equal(loadConfig({ ...BASE, WA_BOT_LID: '999@lid' }).botLid, '999@lid')
+  assert.equal(loadConfig({ ...BASE, WA_BOT_LID: '' }).botLid, undefined)
+})
+
+test('config: boundary values are accepted', () => {
+  for (const env of [
+    { MAIBOT_URL: URL_OK('localhost', 1) },
+    { MAIBOT_URL: URL_OK('[::1]', 65535) },
+    { MAIBOT_TOKEN: '12345678' },
+    { WA_MAX_AGE_SEC: '10' },
+    { WA_MAX_AGE_SEC: '3600' },
+    { WA_SEND_MAX_PER_MIN: '30' },
+    { WA_GROUPS: '12345-12345@g.us' },
+  ]) {
+    assert.doesNotThrow(() => loadConfig({ ...BASE, ...env }), JSON.stringify(env))
+  }
+})
+
+test('config: each bad value is rejected and named without echoing the value', () => {
+  const cases: [Record<string, string>, RegExp][] = [
+    [{ WA_BOT_JID: 'x900@s.whatsapp.net' }, /WA_BOT_JID/],
+    [{ WA_BOT_JID: '900@s.whatsapp.net.evil' }, /WA_BOT_JID/],
+    [{ WA_BOT_LID: 'x1@lid' }, /WA_BOT_LID/],
+    [{ WA_BOT_LID: '1@lidx' }, /WA_BOT_LID/],
+    [{ WA_GROUPS: '' }, /WA_GROUPS must list/],
+    [{ WA_GROUPS: `x${A}` }, /invalid group/],
+    [{ WA_GROUPS: `${A}x` }, /invalid group/],
+    [{ WA_GROUPS: '120363000001-1@g.us' }, /invalid group/],
+    [{ WA_GROUPS: '120363000001-abcde@g.us' }, /invalid group/],
+    [{ WA_GROUPS: `${A},${A}` }, /duplicates/],
+    [{ MAIBOT_URL: `x${BASE.MAIBOT_URL}` }, /MAIBOT_URL/],
+    [{ MAIBOT_URL: `${BASE.MAIBOT_URL}x` }, /MAIBOT_URL/],
+    [{ MAIBOT_URL: URL_OK('127.0.0.1', 0) }, /MAIBOT_URL/],
+    [{ MAIBOT_URL: URL_OK('127.0.0.1', 65536) }, /MAIBOT_URL/],
+    [{ MAIBOT_URL: URL_OK('10.0.0.1', 8000) }, /MAIBOT_URL/],
+    [{ MAIBOT_TOKEN: '1234567' }, /MAIBOT_TOKEN/],
+    [{ MAIBOT_TOKEN: '       x' }, /MAIBOT_TOKEN/],
+    [{ WA_AUTH_DIR: 'rel/auth' }, /WA_AUTH_DIR must be an absolute/],
+    [{ WA_STATE_DIR: 'rel/state' }, /WA_STATE_DIR must be an absolute/],
+    [{ WA_STATE_DIR: BASE.WA_AUTH_DIR }, /must differ/],
+    [{ WA_MAX_AGE_SEC: '9' }, /WA_MAX_AGE_SEC/],
+    [{ WA_MAX_AGE_SEC: '3601' }, /WA_MAX_AGE_SEC/],
+    [{ WA_MAX_AGE_SEC: '1.5' }, /WA_MAX_AGE_SEC/],
+    [{ WA_SEND_MAX_PER_MIN: '31' }, /WA_SEND_MAX_PER_MIN/],
+  ]
+  for (const [env, re] of cases) {
+    assert.throws(
+      () => loadConfig({ ...BASE, ...env }),
+      (e: unknown) => {
+        assert.ok(e instanceof ConfigError)
+        assert.match(e.message, re, JSON.stringify(env))
+        for (const v of Object.values(env)) if (v.trim().length > 3) assert.ok(!e.message.includes(v), 'value leaked')
+        return true
+      },
+    )
+  }
+})
+
+// store
+
+const LID2 = '444@lid',
+  PN2 = '444@s.whatsapp.net'
+
+test('store: link validates format and refuses conflicting pairs', () => {
+  const s = new Store(null, BOT)
+  assert.equal(s.link(HUMAN, HUMAN_LID), false, 'arguments swapped')
+  assert.equal(s.link(HUMAN_LID, 'x'), false)
+  assert.equal(s.link(HUMAN_LID, HUMAN), true)
+  assert.equal(s.link(HUMAN_LID, HUMAN), true, 'same pair again is fine')
+  assert.equal(s.conflicts, 0)
+  assert.equal(s.link(HUMAN_LID, OTHER), false, 'lid already paired to another pn')
+  assert.equal(s.link(LID2, HUMAN), false, 'pn already paired to another lid')
+  assert.equal(s.conflicts, 2)
+})
+
+test('store: canonical id sticks to whichever form was seen first', () => {
+  const lidFirst = new Store(null, BOT)
+  assert.equal(lidFirst.canonical(HUMAN_LID), HUMAN_LID)
+  assert.equal(lidFirst.link(HUMAN_LID, HUMAN), true)
+  assert.equal(lidFirst.canonical(HUMAN), HUMAN_LID, 'pn joins the existing lid identity')
+
+  const pnFirst = new Store(null, BOT)
+  assert.equal(pnFirst.canonical(HUMAN), HUMAN)
+  assert.equal(pnFirst.link(HUMAN_LID, HUMAN), true)
+  assert.equal(pnFirst.canonical(HUMAN_LID), HUMAN, 'lid joins the existing pn identity')
+
+  const pairFirst = new Store(null, BOT)
+  pairFirst.link(HUMAN_LID, HUMAN)
+  assert.equal(pairFirst.canonical(HUMAN_LID), HUMAN, 'fresh pair resolves to the pn')
+  assert.equal(pairFirst.canonical(HUMAN), HUMAN)
+
+  const separate = new Store(null, BOT)
+  separate.canonical(LID2)
+  separate.canonical(PN2)
+  assert.equal(separate.link(LID2, PN2), false, 'two ids already used apart are not merged')
+  assert.equal(separate.conflicts, 1)
+  assert.equal(separate.canonical(LID2), LID2)
+  assert.equal(separate.canonical(PN2), PN2)
+})
+
+test('store: self lid maps to the account and members keep their raw form', () => {
+  const s = new Store(null, BOT, { selfLid: '999@lid' })
+  assert.ok(s.isSelf('999@lid'))
+  assert.ok(!s.isSelf(HUMAN))
+  assert.equal(s.addMember(A, HUMAN_LID), HUMAN_LID)
+  assert.equal(s.memberJid(A, HUMAN_LID), HUMAN_LID)
+  assert.equal(s.memberJid(B, HUMAN_LID), undefined)
+  assert.equal(new Store(null, BOT).isSelf('999@lid'), false)
+})
+
+test('store: save prunes by age and by size, oldest first', () => {
+  let now = NOW
+  const s = new Store(null, BOT, { now: () => now })
+  s.markSeen('old')
+  s.setOutbound('old', 'sent', 'wa1|x')
+  now += 2 * 24 * 3600 * 1000
+  s.markSeen('mid')
+  s.save()
+  assert.ok(s.seen('old'), 'exactly at the seen TTL is kept')
+  now += 1
+  s.save()
+  assert.ok(!s.seen('old'), 'past the seen TTL is dropped')
+  assert.ok(s.seen('mid'))
+  assert.ok(s.sentActual('wa1|x'))
+  now = NOW + 7 * 24 * 3600 * 1000
+  s.save()
+  assert.ok(s.outbound('old'), 'exactly at the outbound TTL is kept')
+  now += 1
+  s.save()
+  assert.equal(s.outbound('old'), undefined)
+  assert.ok(!s.sentActual('wa1|x'))
+
+  const big = new Store(null, BOT, { now: () => now })
+  for (let i = 0; i <= 20000; i++) {
+    now = NOW + i
+    big.markSeen(`k${i}`)
+  }
+  big.save()
+  assert.ok(!big.seen('k0'), 'oldest entry evicted at the cap')
+  assert.ok(big.seen('k1'))
+  assert.ok(big.seen('k20000'))
+})
+
+test('store: file is 0600, holds no message text, and refuses foreign or bad state', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mwa-unit-'))
+  const s = new Store(dir, BOT)
+  s.markSeen(K(A, HUMAN, 'm1'))
+  s.save()
+  const file = join(dir, 'state.json')
+  if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600)
+  assert.ok(new Store(dir, BOT).seen(K(A, HUMAN, 'm1')), 'reload keeps dedupe keys')
+  assert.throws(() => new Store(dir, OTHER), /different account/)
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), v: 2 }))
+  assert.throws(() => new Store(dir, BOT), /unsupported version/)
+  const isDir = mkdtempSync(join(tmpdir(), 'mwa-unit-'))
+  mkdirSync(join(isDir, 'state.json'))
+  assert.throws(() => new Store(isDir, BOT), /EISDIR/)
+})
+
+// translate: inbound
+
+const LIMIT = 50
+const wa = (message: unknown, ts: unknown = NOW_S) =>
+  ({ key: {}, message, messageTimestamp: ts }) as unknown as WAMessage
+const reason = (r: { ok: boolean; reason?: string }) => (r.ok ? 'ok' : r.reason)
+
+test('readText: accepts plain text only, inside size and time limits', () => {
+  const long = { toNumber: () => NOW_S }
+  const cases: [WAMessage, string][] = [
+    [wa(null), 'not-text'],
+    [wa('text'), 'not-text'],
+    [wa({}), 'not-text'],
+    [wa({ imageMessage: {} }), 'not-text'],
+    [wa({ conversation: 'hi', imageMessage: {} }), 'not-text'],
+    [wa({ conversation: 'hi', imageMessage: null }), 'ok'],
+    [wa({ conversation: 'hi', messageContextInfo: {} }), 'ok'],
+    [wa({ extendedTextMessage: { text: 'hi', contextInfo: { expiration: 86400 } } }), 'disappearing'],
+    [wa({ extendedTextMessage: { text: 'hi' } }), 'ok'],
+    [wa({ conversation: '   ' }), 'empty'],
+    [wa({ conversation: 'x'.repeat(LIMIT) }), 'ok'],
+    [wa({ conversation: 'x'.repeat(LIMIT + 1) }), 'too-long'],
+    [wa({ conversation: 'hi' }, 0), 'bad-time'],
+    [wa({ conversation: 'hi' }, 'soon'), 'bad-time'],
+    [wa({ conversation: 'hi' }, NOW_S + 300), 'ok'],
+    [wa({ conversation: 'hi' }, NOW_S + 301), 'bad-time'],
+    [wa({ conversation: 'hi' }, NOW_S - 120), 'ok'],
+    [wa({ conversation: 'hi' }, NOW_S - 121), 'stale'],
+    [wa({ conversation: 'hi' }, long), 'ok'],
+  ]
+  for (const [m, want] of cases) assert.equal(reason(readText(m, LIMIT, 120, NOW_S)), want, JSON.stringify(m))
+  const r = readText(wa({ conversation: 'hi' }, long), LIMIT, 120, NOW_S)
+  assert.ok(r.ok && r.value.time === NOW_S)
+})
+
+test('inboundSegments: replies only to known same-group messages; mentions are deduped and checked', () => {
+  const s = new Store(null, BOT)
+  s.markSeen(K(A, HUMAN, 'q1'))
+  const seg = (context: object) => inboundSegments(BOT, A, { text: 't', time: NOW_S, context }, s)
+  const replyTo = { stanzaId: 'q1', participant: HUMAN }
+  assert.deepEqual(seg(replyTo)[0], { type: 'reply', data: K(A, HUMAN, 'q1') })
+  assert.deepEqual(seg({ ...replyTo, remoteJid: A })[0]?.type, 'reply')
+  assert.equal(seg({ ...replyTo, remoteJid: B })[0]?.type, 'text', 'quote from another chat')
+  assert.equal(seg({ ...replyTo, stanzaId: 'q2' })[0]?.type, 'text', 'unknown quote')
+  assert.equal(seg({ ...replyTo, participant: 'nobody' })[0]?.type, 'text')
+  assert.equal(seg({ ...replyTo, stanzaId: 'bad id!' })[0]?.type, 'text')
+  assert.deepEqual(seg({ mentionedJid: [HUMAN, HUMAN, 'junk', OTHER] }), [
+    { type: 'at', data: HUMAN },
+    { type: 'at', data: OTHER },
+    { type: 'text', data: 't' },
+  ])
+  assert.deepEqual(seg({ mentionedJid: 'not-array' }), [{ type: 'text', data: 't' }])
+})
+
+const nickOf = (nickname: unknown) =>
+  inboundFrame({ account: BOT, id: 'i', time: 1, group: A, groupName: 'g', sender: HUMAN, nickname, segments: [] })
+    .message_info.user_info.user_nickname
+
+test('inboundFrame: nickname is trimmed, capped at 64 chars, and has a default', () => {
+  assert.equal(nickOf('  阿岚  '), '阿岚')
+  assert.equal(nickOf('n'.repeat(80)), 'n'.repeat(64))
+  assert.equal(nickOf('   '), 'WhatsApp用户')
+  assert.equal(nickOf(42), 'WhatsApp用户')
+})
+
+// translate: outbound
+
+const policy: OutboundPolicy = {
+  account: BOT,
+  groups: new Set([A]),
+  maxTextLength: LIMIT,
+  maxAgeSec: 120,
+  nowSec: NOW_S,
+  memberJid: (g, c) => (g === A && c === HUMAN ? HUMAN_LID : undefined),
+}
+const out = (data: unknown[], extra: Record<string, unknown> = {}, top: Record<string, unknown> = {}) =>
+  JSON.stringify(frame('mai-1', A, data, extra, top))
+const T = { type: 'text', data: 'hi' }
+
+test('parseOutbound: rejects each unsafe frame with its own reason', () => {
+  const custom = JSON.stringify({ is_custom_message: true, message_info: frame('m', A, [T]).message_info })
+  const cases: [unknown, string][] = [
+    [42, 'frame'],
+    [null, 'frame'],
+    ['x'.repeat(65537), 'frame'],
+    ['{nope', 'json'],
+    [custom, 'custom'],
+    [out([T], { platform: 'qq' }), 'platform'],
+    [out([T], { group_info: { group_id: B } }), 'group'],
+    [out([T], { group_info: { group_id: 7 } }), 'group'],
+    [out([T], { message_id: 'bad id' }), 'message-id'],
+    [out([T], { message_id: 7 }), 'message-id'],
+    [out([T], {}, { account_id: OTHER }), 'account'],
+    [out([T], { additional_config: { platform_io_account_id: OTHER } }), 'account'],
+    [out([T], { receiver_info: { group_info: { group_id: B } } }), 'receiver'],
+    [out([T], { time: NOW_S - 601 }), 'stale'],
+    [out([T], { time: 0 }), 'time'],
+    [out([T], { time: null }), 'time'],
+    [out([T], { time: NOW_S + 301 }), 'time'],
+    [out([T], { receiver_info: {} }), 'receiver'],
+    [out([T], { receiver_info: { user_info: { user_id: HUMAN } } }), 'receiver'],
+    [out([]), 'segments'],
+    [out(Array.from({ length: 33 }, () => T)), 'segments'],
+    [
+      JSON.stringify({ message_info: frame('m', A, []).message_info, message_segment: { type: 'seglist', data: 'x' } }),
+      'segments',
+    ],
+    [out([T, { type: 'at', data: 5 }]), 'mention'],
+    [out([T, { type: 'at', data: OTHER }]), 'mention-unverified'],
+    [out([T, { type: 'image', data: 'x' }]), 'unsupported-segment'],
+    [out([T, null]), 'unsupported-segment'],
+    [out([{ type: 'text', data: '  ' }]), 'text'],
+    [out([{ type: 'text', data: 'x'.repeat(LIMIT + 1) }]), 'text'],
+  ]
+  for (const [raw, want] of cases) assert.equal(reason(parseOutbound(raw, policy)), want, String(raw).slice(0, 120))
+})
+
+const accepted = (raw: unknown) => {
+  const r = parseOutbound(raw, policy)
+  assert.ok(r.ok, r.ok ? '' : r.reason)
+  return r.value
+}
+
+test('parseOutbound: accepted shapes', () => {
+  assert.deepEqual(accepted(out([T], {}, { account_id: BOT })), {
+    group: A,
+    mid: 'mai-1',
+    time: NOW_S,
+    text: 'hi',
+    mentions: [],
+  })
+  assert.equal(accepted(Buffer.from(out([T]))).text, 'hi')
+  assert.equal(accepted(out([T], { receiver_info: { group_info: { group_id: A } } })).text, 'hi')
+  assert.equal(accepted(out([T], { time: NOW_S - 600 })).text, 'hi', 'stale cutoff is max(maxAgeSec, 600)')
+  const single = JSON.stringify({ message_info: frame('mai-1', A, []).message_info, message_segment: T })
+  assert.equal(accepted(single).text, 'hi')
+  const plan = accepted(
+    out([
+      { type: 'reply', data: `wa1|${BOT}|${A}|${HUMAN}|q1` },
+      { type: 'at', data: { target_user_id: HUMAN } },
+      { type: 'text', data: 'ok' },
+    ]),
+  )
+  assert.deepEqual(plan, {
+    group: A,
+    mid: 'mai-1',
+    time: NOW_S,
+    text: '@321 ok',
+    mentions: [HUMAN_LID],
+    quoteKey: `wa1|${BOT}|${A}|${HUMAN}|q1`,
+  })
+  const foreign = accepted(out([{ type: 'reply', data: `wa1|${BOT}|${B}|${HUMAN}|q1` }, T]))
+  assert.equal(foreign.quoteKey, undefined, 'a quote key from another group is dropped')
+  assert.equal(accepted(out([{ type: 'text', data: 'x'.repeat(LIMIT) }])).text.length, LIMIT)
+})

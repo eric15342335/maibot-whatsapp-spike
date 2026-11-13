@@ -1,0 +1,130 @@
+// Deterministic fixtures: synthetic IDs only, no real accounts or groups.
+import { EventEmitter } from 'node:events'
+import { proto, type WAMessage } from 'baileys'
+import { Adapter, type AdapterOptions } from '../src/adapter.ts'
+import { DEFAULT_LIMITS } from '../src/config.ts'
+import { Store } from '../src/store.ts'
+
+export const A = '120363000001@g.us',
+  B = '120363000002@g.us',
+  C = '120363000003@g.us'
+export const BOT = '900@s.whatsapp.net',
+  SELF_LID = '999@lid'
+export const HUMAN = '111@s.whatsapp.net',
+  HUMAN_LID = '321@lid'
+export const OTHER = '222@s.whatsapp.net',
+  LID_ONLY = '555@lid'
+export const NOW_S = 1794560000
+export const NOW = NOW_S * 1000
+export const K = (group: string, sender: string, id: string) => `wa1|${BOT}|${group}|${sender}|${id}`
+
+type MsgOpts = {
+  participant?: string
+  participantAlt?: string
+  fromMe?: boolean
+  ts?: number
+  message?: object
+  pushName?: string
+}
+export function msg(id: string, group: string, text = '你好', o: MsgOpts = {}): WAMessage {
+  const m = proto.WebMessageInfo.fromObject({
+    key: { remoteJid: group, id, participant: o.participant ?? HUMAN, fromMe: !!o.fromMe },
+    pushName: o.pushName ?? '阿岚',
+    messageTimestamp: o.ts ?? NOW_S,
+    message: o.message ?? { conversation: text },
+  }) as WAMessage
+  // Baileys runtime-only fields are lost by protobuf conversion; reattach like decode-wa-message does.
+  if (o.participantAlt) m.key.participantAlt = o.participantAlt
+  return m
+}
+export const ext = (text: string, contextInfo: object) => ({ extendedTextMessage: { text, contextInfo } })
+
+export function fakeWa() {
+  const ev = new EventEmitter()
+  const sends: { g: string; content: { text: string; mentions?: string[] }; opts: any }[] = []
+  let n = 0
+  return {
+    ev,
+    sends,
+    groupMetadata: async (g: string) => ({ subject: g === A ? '测试群A' : '测试群B' }),
+    sendMessage: async (
+      g: string,
+      content: { text: string; mentions?: string[] },
+      opts?: any,
+    ): Promise<WAMessage | undefined> => {
+      sends.push({ g, content, opts: opts ?? {} })
+      return msg('OUT' + ++n, g, content.text, { fromMe: true, participant: BOT })
+    },
+  }
+}
+
+export function fakeMai() {
+  const frames: any[] = []
+  return {
+    connected: true,
+    frames,
+    send: async (f: object) => {
+      frames.push(JSON.parse(JSON.stringify(f)))
+    },
+  }
+}
+
+export function setup(over: Partial<AdapterOptions> & { dir?: string | null } = {}) {
+  const store = over.store ?? new Store(over.dir ?? null, BOT, { selfLid: SELF_LID, now: () => NOW })
+  const wa = fakeWa()
+  const mai = fakeMai()
+  const logs: Record<string, unknown>[] = []
+  const sleeps: number[] = []
+  const a = new Adapter({
+    ...DEFAULT_LIMITS,
+    account: BOT,
+    groups: [A, B],
+    store,
+    mai,
+    log: (event, f) => logs.push({ event, ...f }),
+    now: () => NOW,
+    sleep: async ms => {
+      sleeps.push(ms)
+    },
+    ...over,
+  })
+  a.attach(wa)
+  a.sendsEnabled.add(A)
+  a.sendsEnabled.add(B)
+  const emit = async (messages: WAMessage[], type = 'notify') => {
+    wa.ev.emit('messages.upsert', { type, messages })
+    await a.idle()
+  }
+  const out = async (f: unknown) => {
+    a.onFrame(typeof f === 'string' ? f : JSON.stringify(f))
+    await a.idle()
+  }
+  return { a, store, wa, mai, logs, sleeps, emit, out }
+}
+
+/** Poll until cond() is true. Fails after about two seconds. */
+export async function waitFor(cond: () => unknown, what = 'condition'): Promise<void> {
+  for (let i = 0; i < 200; i++) {
+    if (cond()) return
+    await new Promise(r => setTimeout(r, 10))
+  }
+  throw new Error('timeout waiting for ' + what)
+}
+
+export const frame = (
+  id: string,
+  group: string,
+  data: unknown[],
+  extra: Record<string, unknown> = {},
+  top: Record<string, unknown> = {},
+) => ({
+  ...top,
+  message_info: {
+    platform: 'whatsapp',
+    message_id: id,
+    time: NOW_S,
+    group_info: { platform: 'whatsapp', group_id: group, group_name: 'g' },
+    ...extra,
+  },
+  message_segment: { type: 'seglist', data },
+})
