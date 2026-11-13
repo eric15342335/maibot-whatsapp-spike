@@ -1,0 +1,5 @@
+# Core-gate and Python lint image: adds MaiBot's full requirements and the lint tools from uv.lock.
+# Built on the local maibot-wa-test image (build Dockerfile.test first). The live adapter does not run here.
+FROM maibot-wa-test:latest
+RUN cd /opt/pyproject && uv sync --frozen --inexact --no-install-project --group core --group lint -q
+ENV MYPYPATH=/opt/MaiBot
