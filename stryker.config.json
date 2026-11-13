@@ -1,0 +1,18 @@
+{
+  "$schema": "./node_modules/@stryker-mutator/core/schema/stryker-schema.json",
+  "packageManager": "npm",
+  "testRunner": "tap",
+  "tap": {
+    "testFiles": ["test/inbound.test.ts", "test/outbound.test.ts", "test/lifecycle.test.ts", "test/units.test.ts"],
+    "nodeArgs": ["--import", "./test/guard.ts"]
+  },
+  "mutate": ["src/translate.ts", "src/store.ts", "src/adapter.ts", "src/config.ts"],
+  "tsconfigFile": "stryker-no-tsconfig.json",
+  "coverageAnalysis": "perTest",
+  "concurrency": 4,
+  "timeoutMS": 20000,
+  "reporters": ["clear-text", "progress", "json"],
+  "jsonReporter": { "fileName": "logs/mutation.json" },
+  "thresholds": { "high": 85, "low": 70, "break": 60 },
+  "tempDirName": ".stryker-tmp"
+}
