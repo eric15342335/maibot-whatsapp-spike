@@ -135,3 +135,13 @@ The retry joins the tail of the same chat's queue and goes through the same rate
 At most one retry per frame, including across restarts: the retry is made only from `failed` and the record's persisted `retried` flag is set when the retry starts. The retry itself is never watched, so if it times out the record stays `uncertain` and a late result from it is ignored (a possible duplicate-free miss, accepted). Immediate send failures (before the timeout) stay `uncertain` and are not retried, as before.
 
 Cost: if a late rejection does not mean "not posted" (a failure after the relay reached WhatsApp), the retry could post a duplicate. Baileys rejects before relaying in the failure cases seen so far (`transaction failed`, `Connection Closed`), which is why the retry is limited to one.
+
+## Fix: drain queued replies on shutdown
+
+Evidence (2026-11-13, 15:11:32): 6 queued replies were rejected as `whatsapp-down` during a restart, because shutdown closed WhatsApp while replies were still queued.
+
+On a normal stop (`reason` is `shutdown`, from SIGTERM or SIGINT), `stop()` in `src/live.ts` now does this in order: log `stopping`; call `adapter.stopInbound()`, which removes the WhatsApp event listeners but keeps the socket attached; wait up to 30 s (`DRAIN_MS`) for `adapter.idle()` while WhatsApp and the MaiBot link stay open; log `shutdown-drain` with `left` (replies still queued or in flight) and `waited_ms`; then detach, close WhatsApp, wait up to 10 s for saves, stop the MaiBot client as before. Fatal stops (logged out, replaced, MaiBot fatal) skip the drain because the socket is already unusable.
+
+Choice on inbound: new WhatsApp messages are not read during the drain. They would only make MaiBot produce replies that arrive after the close, and unread messages are simply not seen, as in any restart gap. Frames MaiBot had already sent keep arriving through the open MaiBot link and are queued and sent. The late-send watchers (10 minutes) are not waited for; they are dropped as before. Replies still queued after the bound are rejected as before, and the one `shutdown-drain` line gives their count (no ids, no text).
+
+Docker: the adapter's `stop_grace_period` is 50 s in `deploy/compose.yml` (30 s drain, 10 s close grace, margin). `deploy/wa.sh` passes no `-t` to `docker compose stop`, so it follows the compose value. A second signal is not caught (the handlers use `process.once`), so it kills the process at once and ends the wait, as before.

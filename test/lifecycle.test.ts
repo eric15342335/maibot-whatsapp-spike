@@ -139,6 +139,8 @@ type LiveOpts = {
   dir?: string
   env?: Record<string, string>
   saveCreds?: () => Promise<void>
+  drainMs?: number
+  closeGraceMs?: number
 }
 async function startLive(opts: LiveOpts = {}) {
   const dir = opts.dir ?? tmp('wa-live-')
@@ -172,6 +174,8 @@ async function startLive(opts: LiveOpts = {}) {
     sleep: async ms => {
       sleeps.push(ms)
     },
+    drainMs: opts.drainMs,
+    closeGraceMs: opts.closeGraceMs,
     onPairingCode: c => codes.push(c),
   }
   const h = await runLive(cfg, deps, (event, f) => logs.push({ event, ...f }))
@@ -390,6 +394,71 @@ test('live: account restriction pauses sends until lifted', async () => {
   await L.deliver(A, 'after')
   assert.deepEqual(s.sent, [A])
   await L.h.stop()
+})
+
+test('live: shutdown sends queued replies before closing WhatsApp', async () => {
+  const L = await startLive({ drainMs: 5000 })
+  const s = L.socks[0]!
+  await upd(s, { connection: 'open' })
+  const order: string[] = []
+  const gate = Promise.withResolvers<void>()
+  s.sendMessage = async function (this: FakeSock, g: string, c: { text: string }) {
+    await gate.promise
+    order.push('sent')
+    this.sent.push(g)
+    return msg('S1', g, c.text, { fromMe: true, participant: BOT })
+  } as any
+  s.end = () => {
+    order.push('closed')
+    s.ended++
+  }
+  await L.deliver(A, 'q1')
+  await L.deliver(A, 'q2')
+  const stopped = L.h.stop()
+  for (let i = 0; i < 10; i++) await tick()
+  assert.equal(s.ended, 0, 'still open while replies are queued')
+  gate.resolve()
+  await stopped
+  assert.deepEqual(order, ['sent', 'sent', 'closed'])
+  const drain = L.logs.find(l => l.event === 'shutdown-drain')
+  assert.equal(drain?.left, 0)
+  assert.equal(L.logs.filter(l => l.event === 'shutdown-drain').length, 1)
+})
+
+test('live: a queue that does not drain is cut off at the bound and the leftover count is logged', async () => {
+  const L = await startLive({ drainMs: 60, closeGraceMs: 50 })
+  const s = L.socks[0]!
+  await upd(s, { connection: 'open' })
+  s.sendMessage = (() => new Promise(() => {})) as any
+  await L.deliver(A, 'q1')
+  await L.deliver(A, 'q2')
+  await L.deliver(B, 'q3')
+  const t0 = Date.now()
+  await L.h.stop()
+  assert.ok(Date.now() - t0 < 3000)
+  assert.equal(s.ended, 1)
+  const drains = L.logs.filter(l => l.event === 'shutdown-drain')
+  assert.equal(drains.length, 1)
+  assert.equal(drains[0]!.left, 3)
+  assert.ok((drains[0]!.waited_ms as number) >= 50)
+  assert.deepEqual(Object.keys(drains[0]!).toSorted(), ['event', 'left', 'waited_ms'])
+})
+
+test('live: shutdown with nothing queued does not wait, and new inbound stops being forwarded', async () => {
+  const L = await startLive({ drainMs: 60_000 })
+  const s = L.socks[0]!
+  await upd(s, { connection: 'open' })
+  const t0 = Date.now()
+  await L.h.stop()
+  assert.ok(Date.now() - t0 < 2000)
+  const drain = L.logs.find(l => l.event === 'shutdown-drain')
+  assert.equal(drain?.left, 0)
+  s.ev.emit('messages.upsert', {
+    type: 'notify',
+    messages: [msg('late', A, 'hi', { ts: Math.floor(Date.now() / 1000) })],
+  })
+  for (let i = 0; i < 5; i++) await tick()
+  assert.equal(L.frames.length, 0)
 })
 
 test('live: shutdown waits for a pending credential save', async () => {

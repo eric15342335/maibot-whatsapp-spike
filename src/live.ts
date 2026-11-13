@@ -22,6 +22,8 @@ export const MAX_RECONNECTS = 8
 /** Errors that stop the runtime instead of triggering a reconnect. */
 class Fatal extends Error {}
 const STOP_GRACE_MS = 10_000
+/** On a normal shutdown, how long queued replies get to go out before WhatsApp is closed. */
+const DRAIN_MS = 30_000
 
 type LiveSocket = Omit<WaSocket, 'groupMetadata'> & {
   user?: { id: string; lid?: string }
@@ -38,6 +40,10 @@ export type LiveDeps = {
     o: ConstructorParameters<typeof MaiClient>[0],
   ) => Pick<MaiClient, 'connected' | 'send' | 'start' | 'stop'>
   sleep?: (ms: number) => Promise<void>
+  /** Test hook: shutdown drain bound in ms. */
+  drainMs?: number
+  /** Test hook: how long to wait for in-flight work after the drain. */
+  closeGraceMs?: number
   onPairingCode?: (code: string) => void
 }
 
@@ -246,6 +252,22 @@ export async function runLive(
     if (stopping) return
     stopping = true
     log('stopping', { reason })
+    if (reason === 'shutdown') {
+      // New WhatsApp messages would only create replies that cannot be sent in time. Frames MaiBot
+      // already sent are queued and still go out while WhatsApp and the MaiBot link stay open.
+      adapter.stopInbound()
+      const t0 = Date.now()
+      let timer: NodeJS.Timeout | undefined
+      await Promise.race([
+        adapter.idle(),
+        new Promise(r => {
+          timer = setTimeout(r, deps.drainMs ?? DRAIN_MS)
+          timer.unref()
+        }),
+      ])
+      clearTimeout(timer)
+      log('shutdown-drain', { left: adapter.queuedReplies, waited_ms: Date.now() - t0 })
+    }
     adapter.detach()
     try {
       sock?.end(undefined)
@@ -256,7 +278,7 @@ export async function runLive(
     // Bounded so a stalled MaiBot write or credential save cannot block shutdown forever.
     await Promise.race([
       Promise.all([adapter.idle(), credsSaving]),
-      new Promise(r => setTimeout(r, STOP_GRACE_MS).unref()),
+      new Promise(r => setTimeout(r, deps.closeGraceMs ?? STOP_GRACE_MS).unref()),
     ])
     await mai.stop()
     store.save()

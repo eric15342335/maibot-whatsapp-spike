@@ -55,6 +55,7 @@ Adapter log lines are JSON. Events that matter:
 | `maibot-close`, `maibot-error` | link to MaiBot dropped; the adapter reconnects |
 | `whatsapp-reconnect` | link dropped, retrying |
 | `stopping` | process exiting; `reason` says why (`logged-out` means pair again) |
+| `shutdown-drain` | normal stop (SIGTERM or SIGINT) only: queued replies had up to 30 s to go out before WhatsApp closed. `left` is how many were still queued, `waited_ms` how long the wait took. `left` above 0 means those replies were lost (they log as rejected) |
 | `whatsapp-restricted` | WhatsApp is limiting the account; sends paused |
 
 MaiBot logs are Chinese. `检测到新的@消息` means it saw a mention, `工具=wait` means it chose not to reply yet, and `Traceback` or `错误` means an error.
@@ -74,4 +75,5 @@ MaiBot logs are Chinese. `检测到新的@消息` means it saw a mention, `工�
 - The send cap (`WA_SEND_MAX_PER_MIN`, default 6, now 60 with `WA_SEND_MIN_INTERVAL_MS=1000`; allowed range 1 to 60) is shared by all chats, as is the minimum interval (each chat has its own outbound queue, so a hung send in one chat does not delay the others, but sends still start at least one interval apart). A `reject` with `rate-cap` is a lost reply. It is not queued or retried.
 - `configure` restarts MaiBot, which replaces the network the adapter shares. It restarts the adapter too when the adapter was running. After any other MaiBot restart, run `wa.sh restart`, or the adapter logs `ECONNREFUSED 127.0.0.1:8001` forever.
 - `configure` removes MaiBot's default content-avoidance line (`请不要输出违法违规内容...`) from the chat prompts, at the operator's request.
+- `stop` and `restart` give the adapter up to 50 s (`stop_grace_period`): first up to 30 s to send queued replies (`shutdown-drain`), then up to 10 s to finish saves and close. A second SIGTERM or SIGINT ends the process at once. Fatal stops (logged out, replaced) skip the drain.
 - The adapter does not restart by itself. That is deliberate: a logged-out session should stay down until someone looks.

@@ -44,7 +44,8 @@ services:
     volumes:
       - wa-auth:/data/auth
       - wa-state:/data/state
-    stop_grace_period: 20s
+    # 30 s drain of queued replies, 10 s close grace, and margin.
+    stop_grace_period: 50s
     logging:
       driver: json-file
       options:

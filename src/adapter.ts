@@ -112,6 +112,10 @@ class ChatQueues {
   get size(): number {
     return this.#chats.size
   }
+  /** Jobs queued or running across all chats. */
+  get pending(): number {
+    return this.#pending
+  }
   push(key: string, fn: () => Promise<void>): boolean {
     if (this.#pending >= this.#max) return false
     this.#pending++
@@ -231,13 +235,18 @@ export class Adapter {
     wa.ev.on('group-participants.update', this.#onParticipants)
     wa.ev.on('chats.update', this.#onChats)
   }
-  detach(): void {
+  /** Stop listening for WhatsApp events but keep the socket, so queued replies can still be sent. */
+  stopInbound(): void {
     if (!this.#wa) return
     this.#wa.ev.off('messages.upsert', this.#onUpsert)
     this.#wa.ev.off('lid-mapping.update', this.#onLid)
     this.#wa.ev.off('groups.update', this.#onGroups)
     this.#wa.ev.off('group-participants.update', this.#onParticipants)
     this.#wa.ev.off('chats.update', this.#onChats)
+  }
+  detach(): void {
+    if (!this.#wa) return
+    this.stopInbound()
     this.#wa = null
     // A new socket may have missed updates, so it starts from fresh metadata. Fetches still in flight are made stale.
     this.#meta.clear()
@@ -307,6 +316,10 @@ export class Adapter {
   /** Number of chats with queued sends. */
   get chatQueues(): number {
     return this.#outQ.size
+  }
+  /** Replies queued or being sent right now. */
+  get queuedReplies(): number {
+    return this.#outQ.pending
   }
   async idle(): Promise<void> {
     await this.#inQ.idle()
