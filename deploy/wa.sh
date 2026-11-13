@@ -78,6 +78,7 @@ cmd_configure() {
   docker compose up -d maibot >/dev/null
   wait_maibot
   docker compose cp configure_maibot.py maibot:/tmp/configure_maibot.py >/dev/null 2>&1
+  local p; for p in personality_*.toml; do docker compose cp "$p" "maibot:/tmp/$p" >/dev/null 2>&1; done
   local out id
   out=$(docker compose exec -T -e MAIBOT_TOKEN -e WA_BOT_JID -e LLM_BASE_URL -e LLM_API_KEY -e LLM_MODEL \
     -e LLM_REASONING_EFFORT -e BOT_NICKNAME -e BOT_MAX_CONTEXT -e BOT_CLEAR_USERS maibot /MaiMBot/.venv/bin/python /tmp/configure_maibot.py)

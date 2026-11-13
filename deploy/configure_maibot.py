@@ -93,6 +93,18 @@ def bot(doc) -> None:
     # WhatsApp ids (comma-separated) allowed to send /clear, which resets the bot's short-term context in that chat.
     users = [f"whatsapp:{j.strip()}" for j in os.environ.get("BOT_CLEAR_USERS", "").split(",") if j.strip()]
     doc["plugin"]["command_permissions"] = {"core.clear": {"allow_users": users, "allow_chats": []}}
+    # Extra personality profiles, saved to the library but not selected. The WebUI switches between them.
+    personality = doc["personality"]
+    profiles = {str(p["name"]): p.unwrap() if hasattr(p, "unwrap") else dict(p) for p in personality["profiles"]}
+    for path in sorted(Path(__file__).parent.glob("personality_*.toml")):
+        profile = tomlkit.parse(path.read_text(encoding="utf-8")).unwrap()
+        profiles[profile["name"]] = profile
+    library = tomlkit.aot()  # an array of tables: inline tables cannot hold the multi-line prompts
+    for profile in profiles.values():
+        table = tomlkit.table()
+        table.update(profile)
+        library.append(table)
+    personality["profiles"] = library
 
 
 (bot_dir,) = (ROOT / "bots").iterdir()
