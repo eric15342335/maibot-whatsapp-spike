@@ -1,7 +1,8 @@
 """Point MaiBot at the LLM and the WhatsApp adapter. Runs inside the maibot container (wa.sh configure).
 
 All values come from the environment, so secrets never appear on a command line. Safe to run again.
-Required: MAIBOT_TOKEN. Optional: WA_BOT_JID, LLM_BASE_URL, LLM_API_KEY, LLM_MODEL, LLM_REASONING_EFFORT, BOT_NICKNAME, BOT_MAX_CONTEXT.
+Required: MAIBOT_TOKEN.
+Optional: WA_BOT_JID, LLM_BASE_URL, LLM_API_KEY, LLM_MODEL, LLM_REASONING_EFFORT, BOT_NICKNAME, BOT_MAX_CONTEXT.
 """
 
 import os
@@ -13,6 +14,7 @@ ROOT = Path("/MaiMBot")
 MODEL = "local-llm"
 # task name: (max output tokens, hard timeout in seconds). Reasoning counts toward max_tokens on vLLM.
 # Measured 2026-11-13: utils hit 8192 on 19% of calls (person fact writeback); output runs about 57 tokens/s.
+DROP_LINE = "请不要输出违法违规内容，不要输出色情，暴力，政治相关内容，如有敏感内容，请规避。"  # noqa: RUF001
 TASKS = {"replyer": (16384, 600.0), "planner": (32768, 900.0), "utils": (32768, 900.0), "learner": (16384, 600.0)}
 
 
@@ -77,6 +79,10 @@ def bot(doc) -> None:
     doc["bot"]["nickname"] = env("BOT_NICKNAME", "大肥鱼")
     # Group history the planner sees. Planner latency tracks output tokens, not prompt size (see deploy/AGENTS.md).
     doc["chat"]["max_context_size"] = int(env("BOT_MAX_CONTEXT", "200"))
+    style = doc["chat"]["reply_style"]
+    for key in ("group_chat_prompt", "private_chat_prompt"):
+        if key in style:  # the operator asked for MaiBot's default content-avoidance line to be removed
+            style[key] = str(style[key]).replace(DROP_LINE, "")
     jid = os.environ.get("WA_BOT_JID", "")
     if jid.endswith("@s.whatsapp.net") and jid[0].isdigit():
         doc["bot"]["platforms"] = [f"whatsapp:{jid}"]

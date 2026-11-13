@@ -84,8 +84,11 @@ cmd_configure() {
   set_var MAIBOT_URL "ws://127.0.0.1:8001/maim/$id/ws"
   say "MaiBot configured (bot $id). Restarting MaiBot to apply."
   local t; t=$(now)
+  local was_up=; adapter_running && was_up=1
   docker compose restart maibot >/dev/null
   wait_maibot "$t"
+  # The adapter shares MaiBot's network, which a MaiBot restart replaces. Restart it too, or it cannot reconnect.
+  if [[ -n $was_up ]]; then say "Restarting the adapter (it shares MaiBot's network)."; cmd_restart; fi
 }
 
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }

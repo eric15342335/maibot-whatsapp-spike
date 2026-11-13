@@ -60,4 +60,6 @@ MaiBot logs are Chinese. `检测到新的@消息` means it saw a mention, `工�
 - `host.docker.internal` must not be added with `extra_hosts: host-gateway` on Docker Desktop: that adds an IPv6 entry the LLM client tries first and fails.
 - Building MaiBot from a Windows git checkout needs `core.autocrlf=false`, or its entrypoint fails with "no such file or directory". `wa.sh build` handles this.
 - `未找到要回复的目标消息` in MaiBot's WebUI means the model called `reply` with a msg_id that is not in its context (for example `待定`, `last`, or a mis-copied alias). The prompt shows the right id; the model usually gets it on the next round. This is the model, not the adapter. If the id looks like `wa1|...`, it is an adapter bug.
+- `configure` restarts MaiBot, which replaces the network the adapter shares. It restarts the adapter too when the adapter was running. After any other MaiBot restart, run `wa.sh restart`, or the adapter logs `ECONNREFUSED 127.0.0.1:8001` forever.
+- `configure` removes MaiBot's default content-avoidance line (`请不要输出违法违规内容...`) from the chat prompts, at the operator's request.
 - The adapter does not restart by itself. That is deliberate: a logged-out session should stay down until someone looks.
