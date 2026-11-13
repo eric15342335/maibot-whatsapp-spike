@@ -1,0 +1,51 @@
+# Pilot deployment: MaiBot and the WhatsApp adapter on one Docker host.
+# Run from this folder. Secrets come from the env file named by WA_ENV_FILE (see deploy/README.md), never from the repo.
+name: maibot-wa
+
+services:
+  maibot:
+    image: maibot-core:03347c9 # built from MaiBot commit 03347c9 with its own Dockerfile
+    environment:
+      - TZ=${TZ:-UTC}
+      - MAIBOT_LEGACY_0X_UPGRADE_CONFIRMED=1
+      - HTTP_HOST=0.0.0.0
+    ports:
+      - "127.0.0.1:18001:8001" # WebUI and maim gateway, reachable from this computer only
+    volumes:
+      - maibot-config:/MaiMBot/config
+      - maibot-data:/MaiMBot/data
+      - maibot-plugin-data:/MaiMBot/data/plugins
+      - maibot-plugins:/MaiMBot/plugins
+      - maibot-logs:/MaiMBot/logs
+      - maibot-host:/MaiMBot/host
+      - maibot-bots:/MaiMBot/bots
+    # The LLM server runs on the host. Docker Desktop resolves host.docker.internal to it (IPv4).
+    stop_grace_period: 90s
+    restart: unless-stopped
+
+  adapter:
+    image: maibot-wa-adapter
+    build:
+      context: ..
+      dockerfile: Dockerfile.adapter
+    # Shares MaiBot's network namespace, so the gateway is on 127.0.0.1:8001 and MAIBOT_URL stays loopback.
+    network_mode: service:maibot
+    depends_on: [maibot]
+    env_file: ${WA_ENV_FILE:?set WA_ENV_FILE in deploy/.env}
+    volumes:
+      - wa-auth:/data/auth
+      - wa-state:/data/state
+    stop_grace_period: 20s
+    # No automatic restart during the pilot: a logged-out or banned session should stay down until you look.
+    restart: "no"
+
+volumes:
+  maibot-config:
+  maibot-data:
+  maibot-plugin-data:
+  maibot-plugins:
+  maibot-logs:
+  maibot-host:
+  maibot-bots:
+  wa-auth:
+  wa-state:
