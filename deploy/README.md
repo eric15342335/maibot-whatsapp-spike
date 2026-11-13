@@ -1,63 +1,77 @@
 # Pilot deployment (Docker)
 
-MaiBot and the adapter run as two containers from `deploy/compose.yml`. The LLM server stays on the host and MaiBot reaches it at `host.docker.internal:8000`.
+MaiBot and the adapter run as two containers. The LLM server stays on the host. Every task goes through one script:
 
-All commands run from the `deploy/` folder, in Git Bash or PowerShell.
+```bash
+deploy/wa.sh help
+```
 
-## What lives where
+Commands marked LIVE reach real WhatsApp groups.
 
-| Item | Location |
+## Check on the bot
+
+| Want | Command |
 | --- | --- |
-| Adapter secrets (token, bot number, group ids) | `%USERPROFILE%\.maibot-wa\adapter.env`, outside the repo |
-| Path to that file, for compose | `deploy/.env` (git ignores it) |
-| WhatsApp session keys | Docker volume `maibot-wa_wa-auth` |
-| Adapter state (`state.json`, `KILL`) | Docker volume `maibot-wa_wa-state` |
-| MaiBot config, data and logs | Docker volumes `maibot-wa_maibot-*` |
-| MaiBot WebUI | http://127.0.0.1:18001, this computer only |
+| Is it up, which groups, is the LLM reachable | `deploy/wa.sh status` |
+| Follow adapter events (messages in and out) | `deploy/wa.sh logs adapter -f` |
+| Follow MaiBot's thinking (Chinese) | `deploy/wa.sh logs maibot -f` |
+| Recent errors only | `deploy/wa.sh errors` |
+| Last 200 lines instead of 50 | `deploy/wa.sh logs maibot 200` |
 
-## First start
-
-1. Start MaiBot:
-
-   ```bash
-   docker compose up -d maibot
-   ```
-
-2. Fill in `WA_BOT_JID` in the adapter env file with the bot's number: country code plus number, digits only, then `@s.whatsapp.net`. Example: `85291234567@s.whatsapp.net`.
-
-3. Pair the phone and list its groups (about 5 minutes):
-
-   ```bash
-   docker compose run --rm adapter node src/main.ts --list-groups
-   ```
-
-   It prints an 8-character pairing code. On the bot's phone open WhatsApp > Settings > Linked devices > Link a device > Link with phone number instead, and type the code. The command then prints every group the account is in, with its id.
-
-4. Copy the id of the test group into `WA_GROUPS` in the env file.
-
-5. Start the adapter and follow its log:
-
-   ```bash
-   docker compose up -d adapter
-   ```
-
-   ```bash
-   docker compose logs -f adapter
-   ```
-
-   Look for `"event":"whatsapp-open"` with `"groups":1`.
-
-6. Send a message in the test group. MaiBot decides by itself whether to answer. Its reasoning runs at max effort, so a reply can take a minute or more.
+Press Ctrl+C to stop following.
 
 ## Stop, pause, undo
 
-| Goal | Command |
+| Want | Command |
 | --- | --- |
-| Pause traffic, keep the process | `docker compose exec adapter touch /data/state/KILL` |
-| Resume | `docker compose exec adapter rm /data/state/KILL` |
-| Stop the adapter | `docker compose stop adapter` |
-| Stop everything | `docker compose down` (keeps the volumes) |
-| Log the bot out | Stop the adapter, then on the phone remove the device under Linked devices |
-| Delete the WhatsApp session | `docker volume rm maibot-wa_wa-auth` (pair again afterwards) |
+| Pause messages, keep running | `deploy/wa.sh pause` (undo: `resume`) |
+| Stop the adapter | `deploy/wa.sh stop` |
+| Stop everything (data kept) | `deploy/wa.sh down` |
+| Stop serving one group | `deploy/wa.sh remove-group <id>@g.us` |
+| Log the bot out | `deploy/wa.sh unpair`, then remove the device on the phone under Linked devices |
 
-The adapter does not restart by itself. If it stops, read `docker compose logs adapter` first.
+## Add a group (about 2 minutes)
+
+1. Add the bot's number to the group in WhatsApp.
+2. List the ids:
+
+   ```bash
+   deploy/wa.sh groups
+   ```
+
+3. Allow the one you want. This is LIVE:
+
+   ```bash
+   deploy/wa.sh add-group <id>@g.us
+   ```
+
+## Change the model, nickname or reasoning effort
+
+1. Edit the secrets file. Its path is in `deploy/.env`; the default is `~/.maibot-wa/adapter.env`.
+2. Apply the change (about 1 minute):
+
+   ```bash
+   deploy/wa.sh configure
+   ```
+
+## New machine (about 20 minutes)
+
+1. `deploy/wa.sh init` creates the secrets file.
+2. Set `WA_BOT_JID` in it, for example `85291234567@s.whatsapp.net`.
+3. `deploy/wa.sh build` builds the images (about 10 minutes).
+4. `deploy/wa.sh configure`
+5. `deploy/wa.sh groups` prints a pairing code. On the phone, open WhatsApp > Settings > Linked devices > Link a device > Link with phone number instead, and enter it.
+6. `deploy/wa.sh add-group <id>@g.us` (LIVE)
+7. `deploy/wa.sh up` (LIVE)
+
+## Where data lives
+
+| Item | Location |
+| --- | --- |
+| Secrets and settings | file named in `deploy/.env`, outside the repo |
+| WhatsApp session keys | Docker volume `maibot-wa_wa-auth` |
+| Adapter state | Docker volume `maibot-wa_wa-state` |
+| MaiBot config, data, logs | Docker volumes `maibot-wa_maibot-*` |
+| MaiBot WebUI | http://127.0.0.1:18001 (`deploy/wa.sh webui` shows the password) |
+
+The adapter does not restart by itself. If it stops, run `deploy/wa.sh errors` first.

@@ -66,6 +66,7 @@ Lock files: `bun.lock` for Node, `uv.lock` for Python. In `pyproject.toml`, the 
 | `test/core/` | Core gate |
 | `test/fixtures/server.py` | Test-only MaiBot gateway with a fake brain. Do not deploy it |
 | `docs/notes.md` | MaiBot and Baileys contracts the adapter relies on, and the code review log |
+| `deploy/` | Docker pilot: `compose.yml`, `wa.sh` control script, `AGENTS.md` for AI agents |
 
 ## Configuration
 
@@ -76,6 +77,8 @@ Lock files: `bun.lock` for Node, `uv.lock` for Python. In `pyproject.toml`, the 
 The adapter reads only the process environment, never a file in the repo. A config error names the variable but not its value.
 
 ## Live pilot (operator only, about 30 minutes)
+
+For the Docker setup with MaiBot included, use [deploy/README.md](deploy/README.md) and `deploy/wa.sh`. The steps below are for running the adapter on its own.
 
 Use a dedicated test number and one test group whose members have agreed. WhatsApp may restrict accounts that run unofficial clients.
 
