@@ -1,0 +1,54 @@
+// Line-oriented bridge used by the Python core-integration test: real Adapter, fake WhatsApp socket.
+// stdin:  {"op":"inbound"} | {"op":"deliver","frame":{...}}   stdout: one JSON result per line.
+import { createInterface } from 'node:readline'
+import { Adapter } from '../../src/adapter.ts'
+import { DEFAULT_LIMITS } from '../../src/config.ts'
+import { Store } from '../../src/store.ts'
+import { A, B, BOT, HUMAN, HUMAN_LID, SELF_LID, ext, fakeMai, fakeWa, msg } from '../helpers.ts'
+
+const store = new Store(null, BOT, { selfLid: SELF_LID })
+const wa = fakeWa()
+const mai = fakeMai()
+const adapter = new Adapter({
+  ...DEFAULT_LIMITS,
+  sendMinIntervalMs: 0,
+  account: BOT,
+  groups: [A, B],
+  store,
+  mai,
+  sleep: async () => {},
+})
+adapter.attach(wa)
+adapter.sendsEnabled.add(A)
+adapter.sendsEnabled.add(B)
+const now = () => Math.floor(Date.now() / 1000)
+
+for await (const line of createInterface({ input: process.stdin })) {
+  const req = JSON.parse(line)
+  const before = { frames: mai.frames.length, sends: wa.sends.length }
+  if (req.op === 'inbound') {
+    wa.ev.emit('messages.upsert', {
+      type: 'notify',
+      messages: [
+        msg('amb', A, '普通群消息', { ts: now() }),
+        msg('cmd', A, '', {
+          participant: HUMAN_LID,
+          participantAlt: HUMAN,
+          ts: now(),
+          message: ext('@999 你好', { stanzaId: 'amb', participant: HUMAN, mentionedJid: [SELF_LID] }),
+        }),
+      ],
+    })
+  } else if (req.op === 'deliver') {
+    adapter.onFrame(JSON.stringify(req.frame))
+  }
+  await adapter.idle()
+  process.stdout.write(
+    JSON.stringify({
+      frames: mai.frames.slice(before.frames),
+      sends: wa.sends
+        .slice(before.sends)
+        .map(s => ({ group: s.g, content: s.content, quoted: s.opts.quoted?.key?.id ?? null })),
+    }) + '\n',
+  )
+}
