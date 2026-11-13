@@ -22,6 +22,7 @@ const QUOTE_TTL_MS = 6 * 3600 * 1000
 const QUOTE_MAX = 500
 const NAME_TTL_MS = 600_000
 const METADATA_TIMEOUT_MS = 5000
+const META_TTL_MS = 1_800_000
 
 export type Log = (event: string, fields?: Record<string, string | number | boolean>) => void
 
@@ -33,8 +34,11 @@ export interface WaSocket {
     content: { text: string; mentions?: string[] },
     options?: { quoted?: WAMessage },
   ): Promise<WAMessage | undefined>
-  groupMetadata?(jid: string): Promise<{ subject?: string }>
+  groupMetadata?(jid: string): Promise<GroupMeta>
 }
+
+/** Group metadata as Baileys returns it. Cached whole, because Baileys reads the participant list from the cache when it sends. */
+export type GroupMeta = { subject?: string; participants?: { id: string; lid?: string; phoneNumber?: string }[] }
 
 /** Connection to MaiBot (see maibot.ts). send() resolves when the frame is written to the socket. MaiBot does not acknowledge it. */
 export interface MaiLink {
@@ -133,6 +137,10 @@ export class Adapter {
   readonly #quotes: ExpiringCache<WAMessage>
   readonly #own: ExpiringCache<proto.IMessage>
   readonly #names = new Map<string, { name: string; at: number }>()
+  // Group metadata, allowlisted groups only, so the size is bounded by the allowlist.
+  readonly #meta = new Map<string, { meta: GroupMeta; at: number }>()
+  readonly #metaGen = new Map<string, number>()
+  readonly #inflight = new Map<string, Promise<GroupMeta | undefined>>()
   readonly #recentSends: number[] = []
   #lastSend = 0
 
@@ -158,17 +166,95 @@ export class Adapter {
     if (this.#o.store.link(normJid(m?.lid), normJid(m?.pn))) this.#o.store.save()
   }
 
+  // Baileys emits these when a group's subject, settings or members change, so the cached copy is stale.
+  // Only messages.upsert with type notify reaches MaiBot. Baileys delivers history through messaging-history.set
+  // and append upserts, and the adapter listens to neither for messages.
+  readonly #onGroups = (updates: unknown) => {
+    if (Array.isArray(updates)) for (const u of updates) this.#refreshGroup((u as { id?: unknown } | null)?.id)
+  }
+  readonly #onParticipants = (u: { id?: unknown } | null) => {
+    this.#refreshGroup(u?.id)
+  }
+  // A change of the disappearing-message timer arrives as chats.update. Baileys reads it from the cached metadata.
+  readonly #onChats = (updates: unknown) => {
+    if (!Array.isArray(updates)) return
+    for (const u of updates as ({ id?: unknown; ephemeralExpiration?: unknown } | null)[])
+      if (u && 'ephemeralExpiration' in u) this.#refreshGroup(u.id)
+  }
+
   attach(wa: WaSocket): void {
     this.detach()
     this.#wa = wa
     wa.ev.on('messages.upsert', this.#onUpsert)
     wa.ev.on('lid-mapping.update', this.#onLid)
+    wa.ev.on('groups.update', this.#onGroups)
+    wa.ev.on('group-participants.update', this.#onParticipants)
+    wa.ev.on('chats.update', this.#onChats)
   }
   detach(): void {
     if (!this.#wa) return
     this.#wa.ev.off('messages.upsert', this.#onUpsert)
     this.#wa.ev.off('lid-mapping.update', this.#onLid)
+    this.#wa.ev.off('groups.update', this.#onGroups)
+    this.#wa.ev.off('group-participants.update', this.#onParticipants)
+    this.#wa.ev.off('chats.update', this.#onChats)
     this.#wa = null
+    // A new socket may have missed updates, so it starts from fresh metadata. Fetches still in flight are made stale.
+    this.#meta.clear()
+    this.#inflight.clear()
+    for (const g of this.#groups) this.#metaGen.set(g, (this.#metaGen.get(g) ?? 0) + 1)
+  }
+
+  /** Current version of a group's cache entry. Pass it to cacheGroup to drop a fetch that an update or detach overtook. */
+  metaVersion(group: string): number {
+    return this.#metaGen.get(group) ?? 0
+  }
+  /** Store fetched metadata for an allowlisted group. Also feeds the group-name lookup. */
+  cacheGroup(group: string, meta: GroupMeta, version?: number): void {
+    if (!this.#groups.has(group)) return
+    if (version !== undefined && version !== this.metaVersion(group)) return
+    this.#meta.set(group, { meta, at: this.#now() })
+    if (typeof meta.subject === 'string' && meta.subject.trim())
+      this.#names.set(group, { name: meta.subject.trim().slice(0, 100), at: this.#now() })
+  }
+  /** Passed to Baileys as cachedGroupMetadata. On a miss the adapter fetches and caches, so Baileys does not repeat the fetch on every send. */
+  readonly cachedGroupMetadata = async (jid: string): Promise<GroupMeta | undefined> => {
+    const e = this.#meta.get(jid)
+    if (e && this.#now() - e.at < META_TTL_MS) return e.meta
+    if (e) this.#meta.delete(jid)
+    return this.#groups.has(jid) ? this.#load(jid) : undefined // undefined makes Baileys fetch it itself
+  }
+  /** Drop the cached copy and fetch a fresh one in the background. */
+  #refreshGroup(id: unknown): void {
+    if (typeof id !== 'string' || !this.#groups.has(id)) return
+    this.#meta.delete(id)
+    this.#names.delete(id)
+    this.#metaGen.set(id, this.metaVersion(id) + 1)
+    this.#inflight.delete(id) // a fetch that started before this update must not be shared
+    void this.#load(id)
+  }
+  /** Fetch one group's metadata and cache it. Concurrent callers share one fetch. Undefined when the fetch failed or timed out. */
+  #load(group: string): Promise<GroupMeta | undefined> {
+    const running = this.#inflight.get(group)
+    if (running) return running
+    const version = this.metaVersion(group)
+    const p = this.#fetchMeta(group).then(meta => {
+      if (this.#inflight.get(group) === p) this.#inflight.delete(group)
+      if (meta) this.cacheGroup(group, meta, version)
+      return meta
+    })
+    this.#inflight.set(group, p)
+    return p
+  }
+  async #fetchMeta(group: string): Promise<GroupMeta | undefined> {
+    try {
+      return await Promise.race([
+        this.#wa?.groupMetadata?.(group),
+        new Promise<undefined>(r => setTimeout(() => r(undefined), METADATA_TIMEOUT_MS).unref()),
+      ])
+    } catch {
+      return undefined
+    }
   }
   /** Queue a frame received from MaiBot. Returns false if the queue is full. */
   onFrame(raw: unknown): boolean {
@@ -287,15 +373,8 @@ export class Adapter {
     const cached = this.#names.get(group)
     if (cached && this.#now() - cached.at < NAME_TTL_MS) return cached.name
     let name = group
-    try {
-      const meta = await Promise.race([
-        this.#wa?.groupMetadata?.(group),
-        new Promise<undefined>(r => setTimeout(() => r(undefined), METADATA_TIMEOUT_MS).unref()),
-      ])
-      if (typeof meta?.subject === 'string' && meta.subject.trim()) name = meta.subject.trim().slice(0, 100)
-    } catch {
-      /* keep jid as name */
-    }
+    const meta = await this.#load(group) // also caches the participants, so the next send does not fetch them
+    if (typeof meta?.subject === 'string' && meta.subject.trim()) name = meta.subject.trim().slice(0, 100)
     this.#names.set(group, { name, at: this.#now() })
     return name
   }

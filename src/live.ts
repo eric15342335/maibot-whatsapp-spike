@@ -2,8 +2,8 @@
 // The Baileys factories are passed in so tests can drive reconnects with a fake socket.
 import { chmodSync, lstatSync, mkdirSync, readdirSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
-import { jidNormalizedUser } from 'baileys'
-import { Adapter, redact, type Log, type WaSocket } from './adapter.ts'
+import { jidNormalizedUser, proto } from 'baileys'
+import { Adapter, redact, type GroupMeta, type Log, type WaSocket } from './adapter.ts'
 import type { Config } from './config.ts'
 import { MaiClient } from './maibot.ts'
 import { Store } from './store.ts'
@@ -26,9 +26,7 @@ const STOP_GRACE_MS = 10_000
 type LiveSocket = Omit<WaSocket, 'groupMetadata'> & {
   user?: { id: string; lid?: string }
   authState?: { creds?: { registered?: boolean } }
-  groupMetadata(
-    jid: string,
-  ): Promise<{ subject?: string; participants?: { id: string; lid?: string; phoneNumber?: string }[] }>
+  groupMetadata(jid: string): Promise<GroupMeta>
   requestPairingCode?(phone: string): Promise<string>
   end(err?: Error): void
 }
@@ -140,9 +138,11 @@ export async function runLive(
     const enabled = new Set<string>()
     for (const g of cfg.groups) {
       // One group at a time keeps metadata requests slow and polite.
+      const version = adapter.metaVersion(g)
       // oxlint-disable-next-line no-await-in-loop
       const meta = await s.groupMetadata(g)
       if (stopping || sock !== s) return false
+      adapter.cacheGroup(g, meta, version)
       store.resetMembers(g)
       let member = false
       for (const p of meta.participants ?? []) {
@@ -171,7 +171,15 @@ export async function runLive(
       logger: baileysLogger(log),
       markOnlineOnConnect: false,
       syncFullHistory: false,
-      shouldSyncHistoryMessage: () => false,
+      // Baileys warns when every processable history type is refused (Socket/socket.js:33-37), because the initial
+      // LID to phone number mappings arrive with the INITIAL_BOOTSTRAP sync (Utils/history.js:44-49, stored at
+      // Utils/process-message.js:264-268). Accept that one type. RECENT, FULL and the others stay off, so no recent
+      // or full backlog is requested, and Baileys still goes online at once (Socket/chats.js:1077-1082). The bootstrap
+      // is sent only when a device is first linked, and it can carry some messages. The adapter never
+      // reads messaging-history.set, and history messages never arrive as notify upserts.
+      shouldSyncHistoryMessage: ({ syncType }: { syncType?: number | null }) =>
+        syncType === proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP,
+      cachedGroupMetadata: adapter.cachedGroupMetadata,
       getMessage: adapter.getMessage,
     })
     sock = s
