@@ -52,3 +52,21 @@ One bot account per adapter process. MaiBot's outbound frames can omit the accou
 | ws 8.22.1 instead of the plan's 8.18.3 | The user asked for current dependencies |
 | Stryker leaves out e2e | e2e needs the Python fixture |
 | Heartbeat test, readline timeout in the core bridge, `waitFor` timeout, apt package pins, LID-only lookup through Baileys' mapping store | Low value. Skipped at the user's request. The LID gap is listed under Limitations in the README |
+
+## Review 2026-11-13: quote fix and private chats
+
+Seven read-only Codex runs: `gpt-6-luna` at xhigh on adapter.ts, translate.ts, store.ts and config wiring, and `gpt-6.1-sol` at medium on privacy, protocol and tests. Reports are in `logs/reviews/`. The protocol review found the inbound DM and private reply shapes match MaiBot's source.
+
+### Fixed (commit 732ee2d)
+
+1. Short WhatsApp ids in send error text reached the logs. Error text now masks any `digits@domain`.
+2. A private frame naming `toString` or `__proto__` read an inherited value as the route. DM routes are now own keys only and must be user jids.
+3. A DM quote whose `remoteJid` was a known alias of the sender, but not the current chat jid, was dropped. It now resolves through the canonical id.
+4. Private replies waited for the group checks after connect, and the adapter exited when it was in no allowlisted group. Private replies now need only the verified identity, and with DMs on the adapter keeps running with no group.
+
+### Not fixed, and why
+
+| Finding | Reason |
+| --- | --- |
+| Legacy reservations should return MaiBot's id | MaiBot restarted after the fix and reloaded its history from the database, which holds the WhatsApp ids the old echo wrote. The WhatsApp key is correct for those messages, and they age out in 7 days |
+| No test drives MaiBot's planner history lookup | That needs the whole Maisaka runtime. The live DM test showed the id round trip working |
