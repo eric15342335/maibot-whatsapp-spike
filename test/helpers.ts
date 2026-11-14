@@ -44,10 +44,18 @@ export const ext = (text: string, contextInfo: object) => ({ extendedTextMessage
 export function fakeWa() {
   const ev = new EventEmitter()
   const sends: { g: string; content: { text: string; mentions?: string[] }; opts: any }[] = []
+  const reads: { remoteJid?: string | null; id?: string | null; participant?: string | null }[][] = []
   let n = 0
   return {
     ev,
     sends,
+    reads,
+    /** Set to make readMessages reject. */
+    readFail: undefined as Error | undefined,
+    readMessages: async function (this: { readFail?: Error }, keys: (typeof reads)[number]) {
+      reads.push(keys)
+      if (this.readFail) throw this.readFail
+    },
     groupMetadata: async (g: string) => ({ subject: g === A ? '测试群A' : '测试群B' }),
     sendMessage: async (
       g: string,

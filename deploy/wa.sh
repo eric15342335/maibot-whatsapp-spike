@@ -47,6 +47,7 @@ BOT_NICKNAME=大肥鱼
 BOT_MAX_CONTEXT=200
 BOT_CLEAR_USERS=
 WA_PRIVATE_CHATS=1
+WA_READ_RECEIPTS=1
 EOF
     chmod 600 "$f"
     local p="$f"; command -v cygpath >/dev/null && p=$(cygpath -m "$f")

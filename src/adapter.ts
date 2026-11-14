@@ -38,6 +38,8 @@ export interface WaSocket {
     options?: { quoted?: WAMessage },
   ): Promise<WAMessage | undefined>
   groupMetadata?(jid: string): Promise<GroupMeta>
+  /** Marks messages read (blue ticks). Optional, so a socket without it just sends no receipts. */
+  readMessages?(keys: WAMessageKey[]): Promise<void>
 }
 
 /** Group metadata as Baileys returns it. Cached whole, because Baileys reads the participant list from the cache when it sends. */
@@ -60,6 +62,8 @@ export type AdapterOptions = Limits & {
   sleep?: (ms: number) => Promise<void>
   /** Forward private chats and allow replies to people who messaged first. Off by default. */
   privateChats?: boolean
+  /** Send WhatsApp read receipts for messages forwarded to MaiBot. On unless set to false. */
+  readReceipts?: boolean
 }
 
 /** Error text for logs: WhatsApp ids of any length and long digit runs (phone numbers) masked, length capped. */
@@ -187,6 +191,8 @@ export class Adapter {
   readonly #recentSends: number[] = []
   /** Earliest time the next send may start. Slots are reserved in one step, so chats cannot send together. */
   #nextSlot = 0
+  /** True while read receipts are failing, so a long outage logs one line. */
+  #receiptFailing = false
 
   constructor(o: AdapterOptions) {
     if (!PN_JID.test(o.account) || !o.groups.length || !o.groups.every(g => GROUP_JID.test(g)))
@@ -350,18 +356,50 @@ export class Adapter {
   async receive(event: unknown): Promise<void> {
     const ev = event as { type?: unknown; messages?: unknown } | null
     if (ev?.type !== 'notify' || !Array.isArray(ev.messages)) return
+    // Keys of the messages MaiBot's link accepted. One receipt call covers the whole upsert, sent after the batch is handled.
+    const wa = this.#wa // a receipt goes only to the socket that received the batch
+    const forwarded: WAMessageKey[] = []
     for (const m of ev.messages as WAMessage[]) {
       try {
         // Messages are handled in order, one at a time.
         // oxlint-disable-next-line no-await-in-loop
-        await this.#receiveOne(m)
+        const key = await this.#receiveOne(m)
+        if (key) forwarded.push(key)
       } catch (e) {
         this.#log('error', { message: errMessage(e) })
       }
     }
+    this.#markRead(wa, forwarded)
   }
 
-  async #receiveOne(m: WAMessage): Promise<void> {
+  /**
+   * Fire and forget: a receipt never delays the inbound queue and its failure never affects a message.
+   * Baileys stops at the first failing chat, so each chat gets its own call. Its own IQ is bounded by defaultQueryTimeoutMs.
+   * A failure is logged once, then not again until a receipt call succeeds.
+   */
+  #markRead(wa: WaSocket | null, keys: WAMessageKey[]): void {
+    if (!keys.length || this.#o.readReceipts === false || !wa?.readMessages || wa !== this.#wa || this.#killed()) return
+    const byChat = new Map<string, WAMessageKey[]>()
+    for (const k of keys) byChat.set(k.remoteJid ?? '', [...(byChat.get(k.remoteJid ?? '') ?? []), k])
+    for (const chatKeys of byChat.values()) {
+      const failed = (e: unknown) => {
+        if (this.#receiptFailing) return
+        this.#receiptFailing = true
+        this.#log('receipt-failed', { reason: errMessage(e), count: chatKeys.length })
+      }
+      try {
+        wa.readMessages(chatKeys).then(() => {
+          this.#receiptFailing = false
+          return true
+        }, failed)
+      } catch (e) {
+        failed(e)
+      }
+    }
+  }
+
+  /** Returns the message key when the frame reached MaiBot's link, so the caller can mark it read. */
+  async #receiveOne(m: WAMessage): Promise<WAMessageKey | undefined> {
     if (this.#killed()) return
     const k = m?.key
     if (!k || k.fromMe || typeof k.id !== 'string' || !STANZA_ID.test(k.id)) return
@@ -420,6 +458,7 @@ export class Adapter {
     )
     // Private chats are logged without the person's id.
     this.#log('inbound', { ...(isGroup ? { group: chatJid } : { chat: 'private' }), segments: segments.length })
+    return k
   }
 
   /** Link a verified LID and PN pair and save it at once, so it survives even if this message is dropped later. */

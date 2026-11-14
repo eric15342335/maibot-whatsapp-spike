@@ -26,6 +26,8 @@ export type Config = Limits & {
   killFile: string
   /** Forward private chats to MaiBot and let it reply to people who messaged the bot first. */
   privateChats: boolean
+  /** Send WhatsApp read receipts for messages forwarded to MaiBot. */
+  readReceipts: boolean
 }
 
 export const DEFAULT_LIMITS: Limits = {
@@ -81,7 +83,21 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
   }
   const pc = env.WA_PRIVATE_CHATS ?? ''
   if (!['', '0', '1'].includes(pc)) errors.push('WA_PRIVATE_CHATS must be 0 or 1')
+  const rr = env.WA_READ_RECEIPTS ?? ''
+  if (!['', '0', '1'].includes(rr)) errors.push('WA_READ_RECEIPTS must be 0 or 1')
   if (errors.length) throw new ConfigError(errors.join('; '))
   const privateChats = pc === '1'
-  return { ...limits, botJid, botLid, groups, maibotUrl, maibotToken, authDir, stateDir, killFile, privateChats }
+  return {
+    ...limits,
+    botJid,
+    botLid,
+    groups,
+    maibotUrl,
+    maibotToken,
+    authDir,
+    stateDir,
+    killFile,
+    privateChats,
+    readReceipts: rr !== '0',
+  }
 }
