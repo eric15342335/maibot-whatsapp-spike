@@ -6,6 +6,7 @@ import { jidNormalizedUser, proto } from 'baileys'
 import { Adapter, redact, type GroupMeta, type Log, type WaSocket } from './adapter.ts'
 import type { Config } from './config.ts'
 import { MaiClient } from './maibot.ts'
+import { createWaProxyTransport } from './proxy.ts'
 import { Store } from './store.ts'
 
 // Baileys DisconnectReason codes that stop the process. Reconnecting after these would fail again or fight another session.
@@ -92,201 +93,219 @@ export async function runLive(
   log: Log,
 ): Promise<{ stop(): Promise<void>; done: Promise<string> }> {
   const prevUmask = process.umask(0o077)
-  secureDir(cfg.authDir, AUTH_FILES)
-  // A custom kill file may sit in the state dir under its own name; allow that one name too.
-  const killName = dirname(cfg.killFile) === cfg.stateDir ? basename(cfg.killFile) : 'KILL'
-  secureDir(cfg.stateDir, { test: (f: string) => STATE_FILES.test(f) || f === killName })
-  const store = new Store(cfg.stateDir, cfg.botJid, { selfLid: cfg.botLid })
-  store.save()
-  let finish!: (reason: string) => void
-  const done = new Promise<string>(r => {
-    finish = r
-  })
-  let stopping = false
-  let sock: LiveSocket | null = null
-
-  const mai = (deps.maiClient ?? (o => new MaiClient(o)))({
-    url: cfg.maibotUrl,
-    token: cfg.maibotToken,
-    log,
-    onFrame: d => adapter.onFrame(d),
-    onFatal: reason => void stop(reason),
-  })
-  const adapter: Adapter = new Adapter({
-    ...cfg,
-    account: cfg.botJid,
-    groups: cfg.groups,
-    killFile: cfg.killFile,
-    store,
-    mai,
-    log,
-  })
-
-  const { state, saveCreds } = await deps.useMultiFileAuthState(cfg.authDir)
-  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>(r => setTimeout(r, ms)))
-  let attempts = 0
-  let credsSaving: Promise<void> = Promise.resolve()
-  const saveSecure = async (): Promise<void> => {
-    await saveCreds()
+  let mai: Pick<MaiClient, 'connected' | 'send' | 'start' | 'stop'> | undefined
+  let proxy: ReturnType<typeof createWaProxyTransport>
+  try {
     secureDir(cfg.authDir, AUTH_FILES)
-  }
-
-  // Identity: must be the configured account. A mismatch is fatal.
-  const checkIdentity = (s: LiveSocket): void => {
-    const self = s.user?.id ? jidNormalizedUser(s.user.id) : ''
-    if (self !== cfg.botJid) throw new Fatal('connected identity does not match WA_BOT_JID')
-    const selfLid = s.user?.lid ? jidNormalizedUser(s.user.lid) : undefined
-    if (selfLid) store.link(selfLid, cfg.botJid)
-  }
-
-  // Membership: reload each group's member list. Returns false if a newer socket took over meanwhile.
-  const loadGroups = async (s: LiveSocket): Promise<boolean> => {
-    const enabled = new Set<string>()
-    for (const g of cfg.groups) {
-      // One group at a time keeps metadata requests slow and polite.
-      const version = adapter.metaVersion(g)
-      // oxlint-disable-next-line no-await-in-loop
-      const meta = await s.groupMetadata(g)
-      if (stopping || sock !== s) return false
-      adapter.cacheGroup(g, meta, version)
-      store.resetMembers(g)
-      let member = false
-      for (const p of meta.participants ?? []) {
-        const id = jidNormalizedUser(p.id)
-        const lid = p.lid ? jidNormalizedUser(p.lid) : id.endsWith('@lid') ? id : undefined
-        const pn = p.phoneNumber ? jidNormalizedUser(p.phoneNumber) : id.endsWith('@s.whatsapp.net') ? id : undefined
-        if (lid && pn) store.link(lid, pn)
-        if (store.isSelf(id)) member = true
-        else store.addMember(g, id) // WhatsApp lists this member, so mentions may use it. Keep the id form the group uses (pn or lid).
-      }
-      if (member) enabled.add(g)
-      else log('group-not-member', { group: g })
-    }
+    // A custom kill file may sit in the state dir under its own name; allow that one name too.
+    const killName = dirname(cfg.killFile) === cfg.stateDir ? basename(cfg.killFile) : 'KILL'
+    secureDir(cfg.stateDir, { test: (f: string) => STATE_FILES.test(f) || f === killName })
+    const store = new Store(cfg.stateDir, cfg.botJid, { selfLid: cfg.botLid })
     store.save()
-    // With private chats on, the bot is still useful outside every group, so it keeps running.
-    if (!enabled.size && !cfg.privateChats) throw new Fatal('bot is not a member of any allowlisted group')
-    adapter.sendsEnabled.clear()
-    for (const g of enabled) adapter.sendsEnabled.add(g)
-    return true
-  }
+    let finish!: (reason: string) => void
+    const done = new Promise<string>(r => {
+      finish = r
+    })
+    let stopping = false
+    let sock: LiveSocket | null = null
 
-  const connect = (): void => {
-    if (stopping) return
-    const s = deps.makeWASocket({
-      auth: state,
-      logger: baileysLogger(log),
-      markOnlineOnConnect: false,
-      syncFullHistory: false,
-      // Baileys warns when every processable history type is refused (Socket/socket.js:33-37), because the initial
-      // LID to phone number mappings arrive with the INITIAL_BOOTSTRAP sync (Utils/history.js:44-49, stored at
-      // Utils/process-message.js:264-268). Accept that one type. RECENT, FULL and the others stay off, so no recent
-      // or full backlog is requested, and Baileys still goes online at once (Socket/chats.js:1077-1082). The bootstrap
-      // is sent only when a device is first linked, and it can carry some messages. The adapter never
-      // reads messaging-history.set, and history messages never arrive as notify upserts.
-      shouldSyncHistoryMessage: ({ syncType }: { syncType?: number | null }) =>
-        syncType === proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP,
-      cachedGroupMetadata: adapter.cachedGroupMetadata,
-      getMessage: adapter.getMessage,
+    mai = (deps.maiClient ?? (o => new MaiClient(o)))({
+      url: cfg.maibotUrl,
+      token: cfg.maibotToken,
+      log,
+      onFrame: d => adapter.onFrame(d),
+      onFatal: reason => void stop(reason),
     })
-    sock = s
-    let paired = false // one pairing code per socket; a replacement socket may ask again
-    s.ev.on('creds.update', () => {
-      // Saves run one after another, and shutdown waits for the last one.
-      credsSaving = credsSaving.then(() => saveSecure()).catch(e => log('error', { message: redact(String(e)) }))
+    const adapter: Adapter = new Adapter({
+      ...cfg,
+      account: cfg.botJid,
+      groups: cfg.groups,
+      killFile: cfg.killFile,
+      store,
+      mai,
+      log,
     })
-    s.ev.on('connection.update', async (u: any) => {
-      try {
-        if (u?.qr && !paired && !s.authState?.creds?.registered && s.requestPairingCode) {
-          paired = true
-          const code = await s.requestPairingCode(cfg.botJid.split('@')[0]!)
-          deps.onPairingCode?.(code)
+
+    const { state, saveCreds } = await deps.useMultiFileAuthState(cfg.authDir)
+    const sleep = deps.sleep ?? ((ms: number) => new Promise<void>(r => setTimeout(r, ms)))
+    let attempts = 0
+    let credsSaving: Promise<void> = Promise.resolve()
+    const saveSecure = async (): Promise<void> => {
+      await saveCreds()
+      secureDir(cfg.authDir, AUTH_FILES)
+    }
+
+    // Identity: must be the configured account. A mismatch is fatal.
+    const checkIdentity = (s: LiveSocket): void => {
+      const self = s.user?.id ? jidNormalizedUser(s.user.id) : ''
+      if (self !== cfg.botJid) throw new Fatal('connected identity does not match WA_BOT_JID')
+      const selfLid = s.user?.lid ? jidNormalizedUser(s.user.lid) : undefined
+      if (selfLid) store.link(selfLid, cfg.botJid)
+    }
+
+    // Membership: reload each group's member list. Returns false if a newer socket took over meanwhile.
+    const loadGroups = async (s: LiveSocket): Promise<boolean> => {
+      const enabled = new Set<string>()
+      for (const g of cfg.groups) {
+        // One group at a time keeps metadata requests slow and polite.
+        const version = adapter.metaVersion(g)
+        // oxlint-disable-next-line no-await-in-loop
+        const meta = await s.groupMetadata(g)
+        if (stopping || sock !== s) return false
+        adapter.cacheGroup(g, meta, version)
+        store.resetMembers(g)
+        let member = false
+        for (const p of meta.participants ?? []) {
+          const id = jidNormalizedUser(p.id)
+          const lid = p.lid ? jidNormalizedUser(p.lid) : id.endsWith('@lid') ? id : undefined
+          const pn = p.phoneNumber ? jidNormalizedUser(p.phoneNumber) : id.endsWith('@s.whatsapp.net') ? id : undefined
+          if (lid && pn) store.link(lid, pn)
+          if (store.isSelf(id)) member = true
+          else store.addMember(g, id) // WhatsApp lists this member, so mentions may use it. Keep the id form the group uses (pn or lid).
         }
-        if (u?.reachoutTimeLock && sock === s) {
-          const lock = u.reachoutTimeLock
-          const ends =
-            lock.timeEnforcementEnds instanceof Date ? lock.timeEnforcementEnds.getTime() : Date.now() + 60_000
-          adapter.pausedUntil = lock.isActive ? ends : 0
-          log(lock.isActive ? 'whatsapp-restricted' : 'whatsapp-restriction-lifted', { until: adapter.pausedUntil })
-        }
-        if (u?.connection === 'open') {
-          checkIdentity(s)
-          adapter.sendsEnabled.clear() // no group sends until membership is confirmed on this socket
-          adapter.whatsappVerified = true // checkIdentity passed, so private replies may go out during the group checks
-          adapter.attach(s) // listen now, so messages arriving during the group checks are not lost
-          let current: boolean
-          try {
-            current = await loadGroups(s)
-          } catch (e) {
-            if (e instanceof Fatal || stopping || sock !== s) throw e
-            // Metadata failed, most likely a dropped link. Close this socket and let the close path reconnect.
-            log('verify-failed', { error: redact(e instanceof Error ? e.message : String(e)) })
-            s.end(e instanceof Error ? e : undefined)
-            return
+        if (member) enabled.add(g)
+        else log('group-not-member', { group: g })
+      }
+      store.save()
+      // With private chats on, the bot is still useful outside every group, so it keeps running.
+      if (!enabled.size && !cfg.privateChats) throw new Fatal('bot is not a member of any allowlisted group')
+      adapter.sendsEnabled.clear()
+      for (const g of enabled) adapter.sendsEnabled.add(g)
+      return true
+    }
+
+    proxy = createWaProxyTransport(cfg.proxy)
+    const connect = (): void => {
+      if (stopping) return
+      const s = deps.makeWASocket({
+        auth: state,
+        logger: baileysLogger(log),
+        markOnlineOnConnect: false,
+        syncFullHistory: false,
+        ...(proxy
+          ? { agent: proxy.agent, fetchAgent: proxy.fetchAgent, options: { dispatcher: proxy.dispatcher } }
+          : {}),
+        // Baileys warns when every processable history type is refused (Socket/socket.js:33-37), because the initial
+        // LID to phone number mappings arrive with the INITIAL_BOOTSTRAP sync (Utils/history.js:44-49, stored at
+        // Utils/process-message.js:264-268). Accept that one type. RECENT, FULL and the others stay off, so no recent
+        // or full backlog is requested, and Baileys still goes online at once (Socket/chats.js:1077-1082). The bootstrap
+        // is sent only when a device is first linked, and it can carry some messages. The adapter never
+        // reads messaging-history.set, and history messages never arrive as notify upserts.
+        shouldSyncHistoryMessage: ({ syncType }: { syncType?: number | null }) =>
+          syncType === proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP,
+        cachedGroupMetadata: adapter.cachedGroupMetadata,
+        getMessage: adapter.getMessage,
+      })
+      sock = s
+      let paired = false // one pairing code per socket; a replacement socket may ask again
+      s.ev.on('creds.update', () => {
+        // Saves run one after another, and shutdown waits for the last one.
+        credsSaving = credsSaving.then(() => saveSecure()).catch(e => log('error', { message: redact(String(e)) }))
+      })
+      s.ev.on('connection.update', async (u: any) => {
+        try {
+          if (u?.qr && !paired && !s.authState?.creds?.registered && s.requestPairingCode) {
+            paired = true
+            const code = await s.requestPairingCode(cfg.botJid.split('@')[0]!)
+            deps.onPairingCode?.(code)
           }
-          if (!current) return
-          attempts = 0 // reset only after a verified connection, so a link that drops during checks still counts
-          log('whatsapp-open', { groups: adapter.sendsEnabled.size })
+          if (u?.reachoutTimeLock && sock === s) {
+            const lock = u.reachoutTimeLock
+            const ends =
+              lock.timeEnforcementEnds instanceof Date ? lock.timeEnforcementEnds.getTime() : Date.now() + 60_000
+            adapter.pausedUntil = lock.isActive ? ends : 0
+            log(lock.isActive ? 'whatsapp-restricted' : 'whatsapp-restriction-lifted', { until: adapter.pausedUntil })
+          }
+          if (u?.connection === 'open') {
+            checkIdentity(s)
+            adapter.sendsEnabled.clear() // no group sends until membership is confirmed on this socket
+            adapter.whatsappVerified = true // checkIdentity passed, so private replies may go out during the group checks
+            adapter.attach(s) // listen now, so messages arriving during the group checks are not lost
+            let current: boolean
+            try {
+              current = await loadGroups(s)
+            } catch (e) {
+              if (e instanceof Fatal || stopping || sock !== s) throw e
+              // Metadata failed, most likely a dropped link. Close this socket and let the close path reconnect.
+              log('verify-failed', { error: redact(e instanceof Error ? e.message : String(e)) })
+              s.end(e instanceof Error ? e : undefined)
+              return
+            }
+            if (!current) return
+            attempts = 0 // reset only after a verified connection, so a link that drops during checks still counts
+            log('whatsapp-open', { groups: adapter.sendsEnabled.size })
+          }
+          if (u?.connection === 'close') {
+            if (sock !== s) return // an older socket; its replacement is already running
+            adapter.detach()
+            sock = null
+            if (stopping) return
+            const code = u?.lastDisconnect?.error?.output?.statusCode
+            const fatal = FATAL.get(code)
+            if (fatal) return void stop(fatal)
+            if (++attempts > MAX_RECONNECTS) return void stop('reconnect-limit')
+            const delay = code === RESTART_REQUIRED ? 0 : Math.min(60000, 1000 * 2 ** (attempts - 1))
+            log('whatsapp-reconnect', { attempt: attempts, delay, code: Number(code) || 0 })
+            await sleep(delay)
+            try {
+              connect()
+            } catch (e) {
+              void stop(e instanceof Error ? redact(e.message) : 'reconnect-error')
+            }
+          }
+        } catch (e) {
+          if (sock !== s && !(e instanceof Fatal)) return
+          void stop(e instanceof Fatal ? e.message : e instanceof Error ? redact(e.message) : 'connection-error')
         }
-        if (u?.connection === 'close') {
-          if (sock !== s) return // an older socket; its replacement is already running
-          adapter.detach()
-          sock = null
-          if (stopping) return
-          const code = u?.lastDisconnect?.error?.output?.statusCode
-          const fatal = FATAL.get(code)
-          if (fatal) return void stop(fatal)
-          if (++attempts > MAX_RECONNECTS) return void stop('reconnect-limit')
-          const delay = code === RESTART_REQUIRED ? 0 : Math.min(60000, 1000 * 2 ** (attempts - 1))
-          log('whatsapp-reconnect', { attempt: attempts, delay, code: Number(code) || 0 })
-          await sleep(delay)
-          connect()
-        }
-      } catch (e) {
-        if (sock !== s && !(e instanceof Fatal)) return
-        void stop(e instanceof Error ? e.message : 'connection-error')
+      })
+    }
+
+    async function stop(reason: string): Promise<void> {
+      if (stopping) return
+      stopping = true
+      log('stopping', { reason })
+      if (reason === 'shutdown') {
+        // New WhatsApp messages would only create replies that cannot be sent in time. Frames MaiBot
+        // already sent are queued and still go out while WhatsApp and the MaiBot link stay open.
+        adapter.stopInbound()
+        const t0 = Date.now()
+        let timer: NodeJS.Timeout | undefined
+        await Promise.race([
+          adapter.idle(),
+          new Promise(r => {
+            timer = setTimeout(r, deps.drainMs ?? DRAIN_MS)
+            timer.unref()
+          }),
+        ])
+        clearTimeout(timer)
+        log('shutdown-drain', { left: adapter.queuedReplies, waited_ms: Date.now() - t0 })
       }
-    })
-  }
-
-  async function stop(reason: string): Promise<void> {
-    if (stopping) return
-    stopping = true
-    log('stopping', { reason })
-    if (reason === 'shutdown') {
-      // New WhatsApp messages would only create replies that cannot be sent in time. Frames MaiBot
-      // already sent are queued and still go out while WhatsApp and the MaiBot link stay open.
-      adapter.stopInbound()
-      const t0 = Date.now()
-      let timer: NodeJS.Timeout | undefined
+      adapter.detach()
+      try {
+        sock?.end(undefined)
+      } catch {
+        /* already closed */
+      }
+      sock = null
+      proxy?.destroy()
+      // Bounded so a stalled MaiBot write or credential save cannot block shutdown forever.
       await Promise.race([
-        adapter.idle(),
-        new Promise(r => {
-          timer = setTimeout(r, deps.drainMs ?? DRAIN_MS)
-          timer.unref()
-        }),
+        Promise.all([adapter.idle(), credsSaving]),
+        new Promise(r => setTimeout(r, deps.closeGraceMs ?? STOP_GRACE_MS).unref()),
       ])
-      clearTimeout(timer)
-      log('shutdown-drain', { left: adapter.queuedReplies, waited_ms: Date.now() - t0 })
+      await mai?.stop()
+      store.save()
+      process.umask(prevUmask)
+      finish(reason)
     }
-    adapter.detach()
-    try {
-      sock?.end(undefined)
-    } catch {
-      /* already closed */
-    }
-    sock = null
-    // Bounded so a stalled MaiBot write or credential save cannot block shutdown forever.
-    await Promise.race([
-      Promise.all([adapter.idle(), credsSaving]),
-      new Promise(r => setTimeout(r, deps.closeGraceMs ?? STOP_GRACE_MS).unref()),
-    ])
-    await mai.stop()
-    store.save()
-    process.umask(prevUmask)
-    finish(reason)
-  }
 
-  mai.start()
-  connect()
-  return { stop: () => stop('shutdown'), done }
+    mai.start()
+    connect()
+    return { stop: () => stop('shutdown'), done }
+  } catch (e) {
+    proxy?.destroy()
+    await mai?.stop().catch(() => {})
+    process.umask(prevUmask)
+    throw e
+  }
 }

@@ -66,9 +66,12 @@ export type AdapterOptions = Limits & {
   readReceipts?: boolean
 }
 
-/** Error text for logs: WhatsApp ids of any length and long digit runs (phone numbers) masked, length capped. */
+/** Error text for logs: URL credentials, auth headers, WhatsApp ids and long digit runs masked, length capped. */
 export const redact = (s: string): string =>
   s
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/]+@/gi, '$1#@')
+    .replace(/((?:proxy-)?authorization["']?\s*:\s*["']?digest\s+)[^\r\n]+/gi, '$1#')
+    .replace(/((?:proxy-)?authorization["']?\s*:\s*["']?(?:(?:basic|bearer|digest|token)\s+)?)[^\s,"']+/gi, '$1#')
     .replace(/[\d:.-]+@[a-z.]+/gi, '#@')
     .replace(/\d{6,}/g, '#')
     .slice(0, 200)

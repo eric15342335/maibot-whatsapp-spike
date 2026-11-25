@@ -1,6 +1,7 @@
 // MaiBot legacy maim_message WebSocket client with bounded reconnect backoff.
+import http from 'node:http'
 import { WebSocket } from 'ws'
-import type { Log, MaiLink } from './adapter.ts'
+import { redact, type Log, type MaiLink } from './adapter.ts'
 
 export type MaiClientOptions = {
   url: string
@@ -20,6 +21,8 @@ export class MaiClient implements MaiLink {
   private timer: NodeJS.Timeout | null = null
   private stopped = false
   private attempt = 0
+  // Dedicated direct agent ensures loopback traffic never inherits http.globalAgent even if NODE_USE_ENV_PROXY=1.
+  private readonly agent = new http.Agent({ keepAlive: false })
   readonly o: MaiClientOptions
   constructor(o: MaiClientOptions) {
     this.o = o
@@ -39,13 +42,20 @@ export class MaiClient implements MaiLink {
     if (this.timer) clearTimeout(this.timer)
     const ws = this.ws
     this.ws = null
-    if (!ws || ws.readyState === WebSocket.CLOSED) return Promise.resolve()
+    if (!ws || ws.readyState === WebSocket.CLOSED) {
+      this.agent.destroy()
+      return Promise.resolve()
+    }
     return new Promise(r => {
-      ws.once('close', () => r())
+      const done = () => {
+        this.agent.destroy()
+        r()
+      }
+      ws.once('close', done)
       ws.close(1000)
       setTimeout(() => {
         ws.terminate()
-        r()
+        done()
       }, 2000).unref()
     })
   }
@@ -70,6 +80,7 @@ export class MaiClient implements MaiLink {
   private open(): void {
     const log = this.o.log ?? (() => {})
     const ws = new WebSocket(this.o.url, {
+      agent: this.agent,
       headers: { authorization: this.o.token, platform: 'whatsapp' },
       handshakeTimeout: this.o.connectTimeoutMs ?? 5000,
       maxPayload: 256 * 1024,
@@ -92,7 +103,7 @@ export class MaiClient implements MaiLink {
       ws.once('close', () => clearInterval(beat))
     })
     ws.on('message', (data: Buffer) => this.o.onFrame(data))
-    ws.on('error', e => log('maibot-error', { message: (e as Error).message }))
+    ws.on('error', e => log('maibot-error', { message: redact((e as Error).message) }))
     ws.on('close', code => {
       ws.removeAllListeners('message')
       if (this.ws === ws) this.ws = null
