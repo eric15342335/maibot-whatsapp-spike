@@ -77,6 +77,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv): Promise<numb
     {
       makeWASocket: baileys.makeWASocket as any,
       useMultiFileAuthState: baileys.useMultiFileAuthState as any,
+      downloadMediaMessage: baileys.downloadMediaMessage as any,
       onPairingCode: code => process.stderr.write(`Pairing code (enter on the phone under Linked devices): ${code}\n`),
     },
     log,

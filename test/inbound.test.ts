@@ -70,18 +70,19 @@ test('LID seen first stays stable after a later verified mapping; no digit infer
   )
 })
 
-test('ignored inputs: self, history, DMs, other groups, malformed, media, view-once, ephemeral, edits, stale', async () => {
+test('ignored inputs: history, DMs, other groups, malformed, unsupported media, view-once, ephemeral, edits, stale', async () => {
   const { mai, emit, a } = setup()
   await emit([
-    msg('s1', A, 'own', { fromMe: true }),
-    msg('s2', A, 'own other device', { participant: BOT }),
-    msg('s3', A, 'own lid', { participant: SELF_LID }),
+    msg('bad-fromme', A, 'mismatched pn', { fromMe: true, participant: HUMAN }),
     msg('dm', HUMAN, 'dm'),
     msg('blocked', C, 'other group'),
     msg('bad id!', A, 'bad id'),
     msg('nop', A, 'no participant', { participant: 'not-a-jid' }),
-    msg('img', A, '', { message: { imageMessage: { caption: 'x' } } }),
+    msg('vid', A, '', { message: { videoMessage: { caption: 'x' } } }),
+    msg('aud', A, '', { message: { audioMessage: {} } }),
+    msg('doc', A, '', { message: { documentMessage: {} } }),
     msg('vo', A, '', { message: { viewOnceMessage: { message: { conversation: 'secret' } } } }),
+    msg('vo-img', A, '', { message: { imageMessage: { viewOnce: true, mimetype: 'image/jpeg' } } }),
     msg('eph', A, '', { message: { ephemeralMessage: { message: { conversation: 'secret' } } } }),
     msg('exp', A, '', { message: ext('disappearing', { expiration: 86400 }) }),
     msg('edit', A, '', { message: { protocolMessage: { type: 14 } } }),
@@ -135,8 +136,8 @@ test('quotes: same-group known target only; unknown or cross-group quotes droppe
 test('PN-addressed sender with LID alt is linked, and the pair is saved even when the message is dropped', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wa-alt-'))
   const { mai, emit } = setup({ dir })
-  await emit([msg('i1', A, '', { participant: HUMAN, participantAlt: HUMAN_LID, message: { imageMessage: {} } })])
-  assert.equal(mai.frames.length, 0, 'media dropped')
+  await emit([msg('i1', A, '', { participant: HUMAN, participantAlt: HUMAN_LID, message: { videoMessage: {} } })])
+  assert.equal(mai.frames.length, 0, 'video dropped')
   assert.equal(new Store(dir, BOT).pairOf(HUMAN_LID), HUMAN, 'pair persisted before the drop')
   await emit([msg('p2', A, 'pn', { participant: HUMAN, participantAlt: HUMAN_LID })])
   await emit([msg('l3', A, 'lid', { participant: HUMAN_LID })])

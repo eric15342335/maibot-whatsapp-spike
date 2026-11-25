@@ -6,16 +6,26 @@ import { GROUP_JID, LID_JID, PN_JID } from './config.ts'
 const PLATFORM = 'whatsapp'
 export const STANZA_ID = /^[A-Za-z0-9._:-]{1,128}$/
 const MAI_ID = /^[\w.:|@-]{1,256}$/
-const MAX_FRAME_BYTES = 65536
+export const MAX_IMAGE_BYTES = 8 * 1024 * 1024
+const MAX_TEXT_FRAME_BYTES = 65536
+const MAX_MEDIA_FRAME_BYTES = 16 * 1024 * 1024
+const MAX_BASE64_LEN = Math.ceil((MAX_IMAGE_BYTES * 4) / 3) + 4
 const MAX_SEGMENTS = 32
-const TEXT_KEYS = new Set(['conversation', 'extendedTextMessage', 'messageContextInfo'])
+const AUX_KEYS = new Set(['messageContextInfo', 'senderKeyDistributionMessage'])
+const TEXT_KEYS = new Set(['conversation', 'extendedTextMessage', ...AUX_KEYS])
+const IMAGE_KEYS = new Set(['imageMessage', ...AUX_KEYS])
+const STICKER_KEYS = new Set(['stickerMessage', ...AUX_KEYS])
+const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif'])
+const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/
 const FUTURE_SKEW_SEC = 300
+
+export type ImageMime = 'image/jpeg' | 'image/png' | 'image/gif' | 'image/webp'
 
 export type Result<T, R extends string = string> = { ok: true; value: T } | { ok: false; reason: R }
 const ok = <T>(value: T): { ok: true; value: T } => ({ ok: true, value })
 const fail = <R extends string>(reason: R): { ok: false; reason: R } => ({ ok: false, reason })
 
-export type Segment = { type: 'text' | 'at' | 'reply'; data: string }
+export type Segment = { type: 'text' | 'at' | 'reply' | 'image' | 'emoji'; data: string }
 
 /** Lookups the translator needs. Store implements it. */
 export interface Directory {
@@ -48,31 +58,157 @@ export const messageKey = (account: string, group: string, sender: string, id: s
 const toNumber = (t: unknown): number =>
   typeof t === 'object' && t !== null && 'toNumber' in t ? (t as { toNumber(): number }).toNumber() : Number(t)
 
-// inbound
-export type TextContent = { text: string; time: number; context: proto.IContextInfo | null | undefined }
-export type TextReject = 'not-text' | 'disappearing' | 'empty' | 'too-long' | 'bad-time' | 'stale'
+/** Identify a supported raster image from its magic bytes, or undefined for anything else. */
+export function detectImageMime(buf: Buffer): ImageMime | undefined {
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg'
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  )
+    return 'image/png'
+  if (
+    buf.length >= 6 &&
+    buf[0] === 0x47 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x38 &&
+    (buf[4] === 0x37 || buf[4] === 0x39) &&
+    buf[5] === 0x61
+  )
+    return 'image/gif'
+  if (
+    buf.length >= 12 &&
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  )
+    return 'image/webp'
+  return undefined
+}
 
-/** Accept recent plain or extended text. View-once, disappearing, edited, media and reaction messages are rejected. */
-export function readText(
+function decodeBase64Image(raw: unknown): Result<{ data: Buffer; mimetype: ImageMime }, 'invalid-media'> {
+  if (typeof raw !== 'string' || !raw.length || raw.length > MAX_BASE64_LEN || raw.length % 4 !== 0)
+    return fail('invalid-media')
+  if (!BASE64_RE.test(raw)) return fail('invalid-media')
+  const data = Buffer.from(raw, 'base64')
+  if (!data.length || data.length > MAX_IMAGE_BYTES) return fail('invalid-media')
+  const mimetype = detectImageMime(data)
+  if (!mimetype) return fail('invalid-media')
+  return ok({ data, mimetype })
+}
+
+// inbound
+export type InboundContent = {
+  kind: 'text' | 'image' | 'emoji'
+  text: string
+  time: number
+  context: proto.IContextInfo | null | undefined
+  fileLength?: number
+}
+export type InboundReject =
+  | 'unsupported'
+  | 'disappearing'
+  | 'empty'
+  | 'too-long'
+  | 'media-too-large'
+  | 'bad-time'
+  | 'stale'
+
+function checkTimestamp(m: WAMessage, maxAgeSec: number, nowSec: number): Result<number, 'bad-time' | 'stale'> {
+  const time = toNumber(m.messageTimestamp)
+  if (!Number.isFinite(time) || time <= 0 || time > nowSec + FUTURE_SKEW_SEC) return fail('bad-time')
+  if (nowSec - time > maxAgeSec) return fail('stale')
+  return ok(time)
+}
+
+function readDeclaredLength(raw: unknown): Result<number | undefined, 'media-too-large'> {
+  if (raw == null) return ok(undefined)
+  const n = toNumber(raw)
+  if (!Number.isFinite(n) || n < 0) return ok(undefined)
+  if (n > MAX_IMAGE_BYTES) return fail('media-too-large')
+  return ok(n)
+}
+
+/** Accept recent text, images (with optional caption) and non-Lottie stickers. View-once, disappearing, edited, video, audio, document and reaction messages are rejected. */
+export function readInbound(
   m: WAMessage,
   maxTextLength: number,
   maxAgeSec: number,
   nowSec: number,
-): Result<TextContent, TextReject> {
-  const body = m.message
-  if (!body || typeof body !== 'object') return fail('not-text')
+): Result<InboundContent, InboundReject> {
+  if ((m?.key as { isViewOnce?: boolean } | null | undefined)?.isViewOnce) return fail('unsupported')
+  const body = m?.message
+  if (!body || typeof body !== 'object') return fail('unsupported')
   const keys = Object.keys(body).filter(k => (body as Record<string, unknown>)[k] != null)
-  if (!keys.length || !keys.every(k => TEXT_KEYS.has(k))) return fail('not-text')
-  const ext = body.extendedTextMessage
-  const text = body.conversation ?? ext?.text
-  const context = ext?.contextInfo
-  if (context?.expiration) return fail('disappearing')
-  if (typeof text !== 'string' || !text.trim()) return fail('empty')
-  if (text.length > maxTextLength) return fail('too-long')
-  const time = toNumber(m.messageTimestamp)
-  if (!Number.isFinite(time) || time <= 0 || time > nowSec + FUTURE_SKEW_SEC) return fail('bad-time')
-  if (nowSec - time > maxAgeSec) return fail('stale')
-  return ok({ text, time, context })
+  if (!keys.length) return fail('unsupported')
+
+  if (keys.every(k => TEXT_KEYS.has(k)) && (body.conversation != null || body.extendedTextMessage != null)) {
+    const ext = body.extendedTextMessage
+    const text = body.conversation ?? ext?.text
+    const context = ext?.contextInfo
+    if (context?.expiration) return fail('disappearing')
+    if (typeof text !== 'string' || !text.trim()) return fail('empty')
+    if (text.length > maxTextLength) return fail('too-long')
+    const ts = checkTimestamp(m, maxAgeSec, nowSec)
+    if (!ts.ok) return ts
+    return ok({ kind: 'text', text, time: ts.value, context })
+  }
+
+  if (keys.every(k => IMAGE_KEYS.has(k)) && body.imageMessage != null) {
+    const img = body.imageMessage
+    if (img.viewOnce) return fail('unsupported')
+    const context = img.contextInfo
+    if (context?.expiration) return fail('disappearing')
+    const mime = typeof img.mimetype === 'string' ? img.mimetype.split(';')[0]!.trim().toLowerCase() : ''
+    if (mime && !ALLOWED_IMAGE_MIMES.has(mime)) return fail('unsupported')
+    const len = readDeclaredLength(img.fileLength)
+    if (!len.ok) return len
+    const caption = typeof img.caption === 'string' ? img.caption : ''
+    if (caption.length > maxTextLength) return fail('too-long')
+    const ts = checkTimestamp(m, maxAgeSec, nowSec)
+    if (!ts.ok) return ts
+    return ok({
+      kind: 'image',
+      text: caption,
+      time: ts.value,
+      context,
+      ...(len.value !== undefined ? { fileLength: len.value } : {}),
+    })
+  }
+
+  if (keys.every(k => STICKER_KEYS.has(k)) && body.stickerMessage != null) {
+    const sticker = body.stickerMessage
+    if (sticker.isLottie) return fail('unsupported')
+    const context = sticker.contextInfo
+    if (context?.expiration) return fail('disappearing')
+    const mime = typeof sticker.mimetype === 'string' ? sticker.mimetype.split(';')[0]!.trim().toLowerCase() : ''
+    if (mime && !ALLOWED_IMAGE_MIMES.has(mime)) return fail('unsupported')
+    const len = readDeclaredLength(sticker.fileLength)
+    if (!len.ok) return len
+    const ts = checkTimestamp(m, maxAgeSec, nowSec)
+    if (!ts.ok) return ts
+    return ok({
+      kind: 'emoji',
+      text: '',
+      time: ts.value,
+      context,
+      ...(len.value !== undefined ? { fileLength: len.value } : {}),
+    })
+  }
+
+  return fail('unsupported')
 }
 
 const QUOTE_CAP = 200
@@ -82,7 +218,13 @@ const QUOTE_CAP = 200
  * knows, so MaiBot still sees what was quoted. The author is never named: the adapter keeps no names for quoted people.
  */
 function quotedPrefix(q: proto.IMessage | null | undefined): string {
-  const raw = q?.conversation ?? q?.extendedTextMessage?.text
+  if (
+    q?.imageMessage?.viewOnce ||
+    q?.imageMessage?.contextInfo?.expiration ||
+    q?.extendedTextMessage?.contextInfo?.expiration
+  )
+    return ''
+  const raw = q?.conversation ?? q?.extendedTextMessage?.text ?? q?.imageMessage?.caption
   if (typeof raw !== 'string' || !raw.trim()) return ''
   const chars = Array.from(raw.trim())
   const body = chars.length > QUOTE_CAP ? `${chars.slice(0, QUOTE_CAP).join('')}…` : chars.join('')
@@ -90,16 +232,17 @@ function quotedPrefix(q: proto.IMessage | null | undefined): string {
 }
 
 /**
- * Build segments: a reply (only to a known message in the same chat), then mentions, then the text.
- * `chat` is the key namespace (group jid, or the sender's canonical id in a private chat). `rawChats` are the jids
+ * Build segments: a reply (only to a known message in the same chat), then mentions, then media (if any), then text (if any).
+ * `chat` is the key namespace (group jid, or the peer's canonical id in a private chat). `rawChats` are the jids
  * WhatsApp may use for that chat in a quote's remoteJid.
  */
 export function inboundSegments(
   account: string,
   chat: string,
-  c: TextContent,
+  c: Pick<InboundContent, 'text' | 'time' | 'context'>,
   dir: Directory,
   rawChats: readonly string[] = [chat],
+  media?: { type: 'image' | 'emoji'; base64: string },
 ): Segment[] {
   const segs: Segment[] = []
   const ctx = c.context
@@ -121,7 +264,8 @@ export function inboundSegments(
   for (const j of new Set(mentioned.slice(0, MAX_SEGMENTS).map(normJid))) {
     if (isUserJid(j)) segs.push({ type: 'at', data: dir.canonical(j) })
   }
-  segs.push({ type: 'text', data: text })
+  if (media) segs.push({ type: media.type, data: media.base64 })
+  if (text.trim()) segs.push({ type: 'text', data: text })
   return segs
 }
 
@@ -134,6 +278,10 @@ export type InboundFrameInput = {
   sender: string
   nickname: unknown
   segments: Segment[]
+  /** True when the human behind the bot's WhatsApp account sent this message manually. */
+  manualSelf?: boolean
+  /** Canonical peer id for a manual private chat message sent by the bot's WhatsApp account. */
+  peer?: string
 }
 export function inboundFrame(i: InboundFrameInput) {
   const nick = typeof i.nickname === 'string' && i.nickname.trim() ? i.nickname.trim().slice(0, 64) : 'WhatsApp用户'
@@ -145,7 +293,11 @@ export function inboundFrame(i: InboundFrameInput) {
       time: i.time,
       ...(i.group ? { group_info: { platform: PLATFORM, group_id: i.group.id, group_name: i.group.name } } : {}),
       user_info: { platform: PLATFORM, user_id: i.sender, user_nickname: nick, user_cardname: null },
-      additional_config: { platform_io_account_id: i.account },
+      additional_config: {
+        platform_io_account_id: i.account,
+        ...(i.manualSelf ? { wa_manual_self: true } : {}),
+        ...(i.peer && !i.group ? { platform_io_target_user_id: i.peer } : {}),
+      },
     },
     message_segment: { type: 'seglist', data: i.segments },
     raw_message: null,
@@ -153,6 +305,12 @@ export function inboundFrame(i: InboundFrameInput) {
 }
 
 // outbound
+type OutboundMedia = {
+  kind: 'image' | 'sticker'
+  data: Buffer
+  mimetype: ImageMime
+}
+
 /** `group` is the chat key (group jid, or the person's canonical id for a private chat). `to` is the jid to send to. */
 export type SendPlan = {
   group: string
@@ -163,6 +321,7 @@ export type SendPlan = {
   text: string
   mentions: string[]
   quoteKey?: string
+  media?: OutboundMedia
 }
 export type OutboundReject =
   | 'custom'
@@ -180,6 +339,8 @@ export type OutboundReject =
   | 'mention'
   | 'mention-unverified'
   | 'unsupported-segment'
+  | 'invalid-media'
+  | 'too-many-media'
   | 'text'
 
 export type OutboundPolicy = {
@@ -202,7 +363,9 @@ export const isStale = (timeSec: number, nowSec: number, maxAgeSec: number): boo
 /** Turn a MaiBot frame into a send plan. Any bad segment rejects the whole frame, so nothing is half posted. */
 export function parseOutbound(raw: unknown, p: OutboundPolicy): Result<SendPlan, OutboundReject> {
   const text0 = typeof raw === 'string' ? raw : Buffer.isBuffer(raw) ? raw.toString('utf8') : null
-  if (text0 === null || Buffer.byteLength(text0) > MAX_FRAME_BYTES) return fail('frame')
+  if (text0 === null) return fail('frame')
+  const frameBytes = Buffer.byteLength(text0)
+  if (frameBytes > MAX_MEDIA_FRAME_BYTES) return fail('frame')
   let frame: any
   try {
     frame = JSON.parse(text0)
@@ -245,6 +408,7 @@ export function parseOutbound(raw: unknown, p: OutboundPolicy): Result<SendPlan,
   let text = ''
   let quoteKey: string | undefined
   const mentions: string[] = []
+  let media: { segType: 'image' | 'emoji'; data: Buffer; mimetype: ImageMime } | undefined
   for (const s of segs) {
     if (s?.type === 'text' && typeof s.data === 'string') text += s.data
     else if (s?.type === 'reply' && typeof s.data === 'string') {
@@ -261,8 +425,37 @@ export function parseOutbound(raw: unknown, p: OutboundPolicy): Result<SendPlan,
       if (!rawJid) return fail('mention-unverified') // the model may only mention people seen in this group
       mentions.push(rawJid) // use the id form the group uses (pn or lid)
       text += '@' + jidDecode(rawJid)!.user + ' '
+    } else if (s?.type === 'image' || s?.type === 'emoji') {
+      if (media) return fail('too-many-media')
+      const decoded = decodeBase64Image(s.data)
+      if (!decoded.ok) return decoded
+      media = { segType: s.type, ...decoded.value }
     } else return fail('unsupported-segment')
   }
-  if (!text.trim() || text.length > p.maxTextLength) return fail('text')
-  return ok({ group, to, private: isPrivate, mid, time: t, text, mentions, ...(quoteKey ? { quoteKey } : {}) })
+  if (!media && frameBytes > MAX_TEXT_FRAME_BYTES) return fail('frame')
+  if (text.length > p.maxTextLength) return fail('text')
+  if (!media && !text.trim()) return fail('text')
+  const trimmedCaption = media && !text.trim() ? '' : text
+  const outMedia: OutboundMedia | undefined = media
+    ? {
+        // WhatsApp stickers cannot carry captions or mentions; send WebP emojis as stickers only when standalone.
+        kind:
+          media.segType === 'emoji' && media.mimetype === 'image/webp' && !trimmedCaption && !mentions.length
+            ? 'sticker'
+            : 'image',
+        data: media.data,
+        mimetype: media.mimetype,
+      }
+    : undefined
+  return ok({
+    group,
+    to,
+    private: isPrivate,
+    mid,
+    time: t,
+    text: trimmedCaption,
+    mentions,
+    ...(quoteKey ? { quoteKey } : {}),
+    ...(outMedia ? { media: outMedia } : {}),
+  })
 }

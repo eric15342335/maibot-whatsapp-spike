@@ -1,9 +1,18 @@
 // Deterministic fixtures: synthetic IDs only, no real accounts or groups.
 import { EventEmitter } from 'node:events'
 import { proto, type WAMessage } from 'baileys'
-import { Adapter, type AdapterOptions } from '../src/adapter.ts'
+import { Adapter, type AdapterOptions, type WaSendContent } from '../src/adapter.ts'
 import { DEFAULT_LIMITS } from '../src/config.ts'
 import { Store } from '../src/store.ts'
+
+// Minimal valid image headers/payloads for offline media tests.
+export const PNG_BYTES = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64',
+)
+export const JPEG_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01])
+export const GIF_BYTES = Buffer.from('GIF89a\x01\x00\x01\x00\x00\x00\x00;', 'binary')
+export const WEBP_BYTES = Buffer.from('RIFF\x1a\x00\x00\x00WEBPVP8 \x0e\x00\x00\x00\x30\x01\x00\x9d\x01\x2a', 'binary')
 
 export const A = '120363000001@g.us',
   B = '120363000002@g.us',
@@ -43,7 +52,18 @@ export const ext = (text: string, contextInfo: object) => ({ extendedTextMessage
 
 export function fakeWa() {
   const ev = new EventEmitter()
-  const sends: { g: string; content: { text: string; mentions?: string[] }; opts: any }[] = []
+  const sends: {
+    g: string
+    content: WaSendContent & {
+      text?: string
+      caption?: string
+      mentions?: string[]
+      image?: Buffer
+      mimetype?: string
+      sticker?: Buffer
+    }
+    opts: any
+  }[] = []
   const reads: { remoteJid?: string | null; id?: string | null; participant?: string | null }[][] = []
   let n = 0
   return {
@@ -57,13 +77,15 @@ export function fakeWa() {
       if (this.readFail) throw this.readFail
     },
     groupMetadata: async (g: string) => ({ subject: g === A ? '测试群A' : '测试群B' }),
-    sendMessage: async (
-      g: string,
-      content: { text: string; mentions?: string[] },
-      opts?: any,
-    ): Promise<WAMessage | undefined> => {
+    sendMessage: async (g: string, content: WaSendContent, opts?: any): Promise<WAMessage | undefined> => {
       sends.push({ g, content, opts: opts ?? {} })
-      return msg('OUT' + ++n, g, content.text, { fromMe: true, participant: BOT })
+      const message =
+        'text' in content
+          ? { conversation: content.text }
+          : 'image' in content
+            ? { imageMessage: { mimetype: content.mimetype, ...(content.caption ? { caption: content.caption } : {}) } }
+            : { stickerMessage: { mimetype: 'image/webp' } }
+      return msg('OUT' + ++n, g, '', { fromMe: true, participant: BOT, message })
     },
   }
 }

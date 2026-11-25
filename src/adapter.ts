@@ -5,37 +5,51 @@ import type { proto, WAMessage, WAMessageKey } from 'baileys'
 import { GROUP_JID, LID_JID, PN_JID, type Limits } from './config.ts'
 import type { Store } from './store.ts'
 import {
+  MAX_IMAGE_BYTES,
   STANZA_ID,
   chatKind,
+  detectImageMime,
   inboundFrame,
   inboundSegments,
   isUserJid,
   messageKey,
   normJid,
   parseOutbound,
-  readText,
+  readInbound,
   isStale,
+  type ImageMime,
   type SendPlan,
 } from './translate.ts'
 
 const QUEUE_MAX = 100
+const QUEUE_MAX_BYTES = 32 * 1024 * 1024
 const QUOTE_TTL_MS = 6 * 3600 * 1000
 const QUOTE_MAX = 500
 const NAME_TTL_MS = 600_000
 const METADATA_TIMEOUT_MS = 5000
 const META_TTL_MS = 1_800_000
+const MEDIA_DOWNLOAD_TIMEOUT_MS = 15_000
+const MANUAL_TRACK_MAX = 5000
 // How long after a send timeout the adapter still watches the send promise for a late result.
 const LATE_WATCH_MS = 600_000
 
 export type Log = (event: string, fields?: Record<string, string | number | boolean>) => void
+
+export type WaSendContent =
+  | { text: string; mentions?: string[] }
+  | { image: Buffer; mimetype: ImageMime; caption?: string; mentions?: string[] }
+  | { sticker: Buffer }
+
+/** Downloads decrypted bytes for one inbound WhatsApp media message, enforcing a byte cap and timeout. */
+export type MediaDownloader = (message: WAMessage, maxBytes: number, timeoutMs: number) => Promise<Buffer>
 
 /** Subset of a Baileys socket used by the adapter. */
 export interface WaSocket {
   ev: { on(event: string, fn: (arg: any) => void): void; off(event: string, fn: (arg: any) => void): void }
   sendMessage(
     jid: string,
-    content: { text: string; mentions?: string[] },
-    options?: { quoted?: WAMessage },
+    content: WaSendContent,
+    options?: { quoted?: WAMessage; messageId?: string },
   ): Promise<WAMessage | undefined>
   groupMetadata?(jid: string): Promise<GroupMeta>
   /** Marks messages read (blue ticks). Optional, so a socket without it just sends no receipts. */
@@ -64,6 +78,10 @@ export type AdapterOptions = Limits & {
   privateChats?: boolean
   /** Send WhatsApp read receipts for messages forwarded to MaiBot. On unless set to false. */
   readReceipts?: boolean
+  /** Download inbound WhatsApp images and stickers. When omitted, inbound media messages are dropped. */
+  downloadMedia?: MediaDownloader
+  /** Pre-allocate outgoing WhatsApp stanza IDs before sending so in-flight echoes are recognized immediately. */
+  nextMessageId?: () => string
 }
 
 /** Error text for logs: URL credentials, auth headers, WhatsApp ids and long digit runs masked, length capped. */
@@ -104,16 +122,19 @@ class SerialQueue {
 }
 
 /**
- * One serial queue per chat, with one cap on the jobs waiting across all chats.
+ * One serial queue per chat, with shared caps on job count and queued bytes across all chats.
  * A chat's queue exists only while it has jobs, so the map stays small.
  */
 class ChatQueues {
   readonly #chats = new Map<string, { tail: Promise<void>; n: number }>()
   #pending = 0
+  #pendingBytes = 0
   readonly #max: number
+  readonly #maxBytes: number
   readonly #onError: (e: unknown) => void
-  constructor(max: number, onError: (e: unknown) => void) {
+  constructor(max: number, maxBytes: number, onError: (e: unknown) => void) {
     this.#max = max
+    this.#maxBytes = maxBytes
     this.#onError = onError
   }
   get size(): number {
@@ -123,9 +144,14 @@ class ChatQueues {
   get pending(): number {
     return this.#pending
   }
-  push(key: string, fn: () => Promise<void>): boolean {
+  canAccept(bytes: number): boolean {
     if (this.#pending >= this.#max) return false
+    return this.#pending === 0 || this.#pendingBytes + bytes <= this.#maxBytes
+  }
+  push(key: string, bytes: number, fn: () => Promise<void>): boolean {
+    if (!this.canAccept(bytes)) return false
     this.#pending++
+    this.#pendingBytes += bytes
     const chat = this.#chats.get(key) ?? { tail: Promise.resolve(), n: 0 }
     chat.n++
     this.#chats.set(key, chat)
@@ -134,6 +160,7 @@ class ChatQueues {
       .catch(this.#onError)
       .finally(() => {
         this.#pending--
+        this.#pendingBytes = Math.max(0, this.#pendingBytes - bytes)
         if (--chat.n === 0) this.#chats.delete(key)
       })
     return true
@@ -176,7 +203,7 @@ export class Adapter {
   whatsappVerified = false
   /** Epoch ms until which WhatsApp restricts this account (reachout time lock). No sends before then. */
   pausedUntil = 0
-  readonly dropped = { queue: 0, stale: 0, maiDown: 0, rate: 0, private: 0, otherChat: 0 }
+  readonly dropped = { queue: 0, stale: 0, maiDown: 0, rate: 0, private: 0, otherChat: 0, media: 0 }
   #wa: WaSocket | null = null
   readonly #o: AdapterOptions
   readonly #groups: ReadonlySet<string>
@@ -187,6 +214,9 @@ export class Adapter {
   readonly #quotes: ExpiringCache<WAMessage>
   readonly #own: ExpiringCache<proto.IMessage>
   readonly #names = new Map<string, { name: string; at: number }>()
+  // Last timestamp (ms) and generation counter when the account owner manually sent a message in a chat.
+  readonly #lastManualAt = new Map<string, number>()
+  readonly #manualGen = new Map<string, number>()
   // Group metadata, allowlisted groups only, so the size is bounded by the allowlist.
   readonly #meta = new Map<string, { meta: GroupMeta; at: number }>()
   readonly #metaGen = new Map<string, number>()
@@ -206,13 +236,14 @@ export class Adapter {
     this.#now = o.now ?? Date.now
     const onError = (e: unknown) => this.#log('error', { message: errMessage(e) })
     this.#inQ = new SerialQueue(QUEUE_MAX, onError)
-    this.#outQ = new ChatQueues(QUEUE_MAX, onError)
+    this.#outQ = new ChatQueues(QUEUE_MAX, QUEUE_MAX_BYTES, onError)
     this.#quotes = new ExpiringCache(QUOTE_MAX, QUOTE_TTL_MS, this.#now)
     this.#own = new ExpiringCache(QUOTE_MAX, QUOTE_TTL_MS, this.#now)
   }
 
   // lifecycle
   readonly #onUpsert = (ev: unknown) => {
+    this.#preScanManualTakeover(ev)
     this.#enqueue(this.#inQ, () => this.receive(ev))
   }
   readonly #onLid = (m: { lid?: unknown; pn?: unknown }) => {
@@ -314,11 +345,18 @@ export class Adapter {
       return undefined
     }
   }
-  /** Queue a frame received from MaiBot. Returns false if the queue is full. */
+  /** Queue a frame received from MaiBot. Returns false if the queue or byte budget is full. */
   onFrame(raw: unknown): boolean {
-    const key = chatQueueKey(raw)
+    const bytes = frameByteSize(raw)
+    if (!this.#outQ.canAccept(bytes)) {
+      this.dropped.queue++
+      this.#log('drop', { reason: 'queue-full' })
+      return false
+    }
+    const { key, chat } = chatQueueTarget(raw)
     const arrived = this.#now()
-    if (this.#outQ.push(key, () => this.deliver(raw, arrived))) return true
+    const manualGen = chat ? (this.#manualGen.get(chat) ?? 0) : 0
+    if (this.#outQ.push(key, bytes, () => this.deliver(raw, arrived, manualGen, key))) return true
     this.dropped.queue++
     this.#log('drop', { reason: 'queue-full' })
     return false
@@ -401,40 +439,143 @@ export class Adapter {
     }
   }
 
-  /** Returns the message key when the frame reached MaiBot's link, so the caller can mark it read. */
+  /**
+   * Record validated manual owner messages synchronously on upsert admission, so slow media downloads or a full
+   * inbound queue in one chat cannot delay takeover suppression in another chat.
+   */
+  #preScanManualTakeover(event: unknown): void {
+    if (this.#killed()) return
+    const ev = event as { type?: unknown; messages?: unknown } | null
+    if (ev?.type !== 'notify' || !Array.isArray(ev.messages)) return
+    const { store } = this.#o
+    for (const m of ev.messages as WAMessage[]) {
+      const k = m?.key
+      if (!k || typeof k.id !== 'string' || !STANZA_ID.test(k.id)) continue
+      const cls = this.#classifyInbound(k, false)
+      if (!cls || !cls.isManualSelf) continue
+      const content = readInbound(m, this.#o.maxTextLength, this.#o.maxAgeSec, this.#now() / 1000)
+      if (!content.ok && content.reason !== 'media-too-large') continue
+      const chat = cls.isGroup ? cls.chatJid : store.canonical(cls.rawPeer)
+      const id = this.#key(chat, this.#o.account, k.id)
+      if (store.isOwnActual(chat, id) || store.seen(id)) continue
+      this.#noteManual(chat)
+    }
+  }
+
+  #classifyInbound(
+    k: WAMessageKey,
+    mutate: boolean,
+  ): { isGroup: boolean; chatJid: string; isManualSelf: boolean; rawPeer: string; altPeer: string } | undefined {
+    const kind = chatKind(k.remoteJid)
+    if (kind === 'other') {
+      if (mutate) this.dropped.otherChat++
+      return undefined
+    }
+    if (kind === 'private' && !this.#o.privateChats) {
+      if (mutate) this.dropped.private++
+      return undefined
+    }
+    const chatJid = k.remoteJid as string
+    if (kind === 'group' && !this.#groups.has(chatJid)) return undefined
+    const { store } = this.#o
+    const isGroup = kind === 'group'
+
+    if (isGroup) {
+      const rawPart = normJid(k.participant)
+      const altPart = normJid(k.participantAlt)
+      if (mutate && isUserJid(rawPart)) this.#learnAlt(rawPart, altPart)
+      if (k.fromMe) {
+        if (rawPart) {
+          const mappedPn = PN_JID.test(rawPart)
+            ? rawPart
+            : (store.pairOf(rawPart) ?? (PN_JID.test(altPart) ? altPart : undefined))
+          if (mappedPn && mappedPn !== this.#o.account) return undefined
+        }
+        return { isGroup: true, chatJid, isManualSelf: true, rawPeer: '', altPeer: '' }
+      }
+      if (!isUserJid(rawPart)) return undefined
+      if (store.isSelf(rawPart)) return { isGroup: true, chatJid, isManualSelf: true, rawPeer: '', altPeer: '' }
+      return { isGroup: true, chatJid, isManualSelf: false, rawPeer: rawPart, altPeer: altPart }
+    }
+
+    const normRemote = normJid(chatJid)
+    if (!isUserJid(normRemote)) return undefined
+    // Never forward Note-to-Self DMs.
+    if (store.isSelf(normRemote)) return undefined
+    if (k.fromMe) {
+      // Hold ambiguous fromMe LID DMs until our own LID is known, so a Note-to-Self LID DM can never leak.
+      if (LID_JID.test(normRemote) && !store.hasSelfLid()) return undefined
+      // On fromMe DMs, Baileys may put sender_pn (self) into remoteJidAlt; do not link it to the peer.
+      return { isGroup: false, chatJid, isManualSelf: true, rawPeer: normRemote, altPeer: '' }
+    }
+    const altPeer = normJid(k.remoteJidAlt)
+    if (mutate) this.#learnAlt(normRemote, altPeer)
+    return { isGroup: false, chatJid, isManualSelf: false, rawPeer: normRemote, altPeer }
+  }
+
+  /** Returns the message key when a non-self frame reached MaiBot's link, so the caller can mark it read. */
   async #receiveOne(m: WAMessage): Promise<WAMessageKey | undefined> {
     if (this.#killed()) return
     const k = m?.key
-    if (!k || k.fromMe || typeof k.id !== 'string' || !STANZA_ID.test(k.id)) return
-    const kind = chatKind(k.remoteJid)
-    if (kind === 'other') return void this.dropped.otherChat++ // status updates, broadcast lists, newsletters
-    if (kind === 'private' && !this.#o.privateChats) return void this.dropped.private++
-    const chatJid = k.remoteJid as string
-    if (kind === 'group' && !this.#groups.has(chatJid)) return
+    if (!k || typeof k.id !== 'string' || !STANZA_ID.test(k.id)) return
+    const cls = this.#classifyInbound(k, true)
+    if (!cls) return
     const { store } = this.#o
-    const isGroup = kind === 'group'
-    const raw = normJid(isGroup ? k.participant : chatJid)
-    if (!isUserJid(raw)) return
-    const alt = normJid(isGroup ? k.participantAlt : k.remoteJidAlt)
-    this.#learnAlt(raw, alt)
-    if (store.isSelf(raw)) return
+    const { isGroup, chatJid, isManualSelf, rawPeer, altPeer } = cls
 
-    const content = readText(m, this.#o.maxTextLength, this.#o.maxAgeSec, this.#now() / 1000)
+    const content = readInbound(m, this.#o.maxTextLength, this.#o.maxAgeSec, this.#now() / 1000)
+    let fallbackManualText: string | undefined
     if (!content.ok) {
-      if (content.reason === 'stale') this.dropped.stale++
-      return
+      if (content.reason === 'stale') {
+        this.dropped.stale++
+        return
+      }
+      if (content.reason === 'media-too-large') {
+        this.dropped.media++
+        this.#log('drop', { reason: 'media-too-large' })
+        if (!isManualSelf) return
+        fallbackManualText = manualMediaFallbackText(m)
+      } else return
     }
 
-    // A private chat is keyed by the person's canonical id, so a PN and a LID for the same person share one chat.
-    const sender = isGroup ? store.addMember(chatJid, raw) : store.canonical(raw)
-    const chat = isGroup ? chatJid : sender
+    // A private chat is keyed by the peer's canonical id, so a PN and a LID for the same person share one chat.
+    const sender = isManualSelf
+      ? this.#o.account
+      : isGroup
+        ? store.addMember(chatJid, rawPeer)
+        : store.canonical(rawPeer)
+    const chat = isGroup ? chatJid : store.canonical(rawPeer)
     const id = this.#key(chat, sender, k.id)
+    if (isManualSelf && store.isOwnActual(chat, id)) return
     if (store.seen(id)) return
-    const rawChats = isGroup ? [chatJid] : [raw, ...(isUserJid(alt) ? [alt] : [])]
-    const segments = inboundSegments(this.#o.account, chat, content.value, store, rawChats)
+
+    // Suppress stale in-flight or queued bot replies immediately when the account owner manually sends a message.
+    if (isManualSelf) this.#noteManual(chat)
+
+    let media: { type: 'image' | 'emoji'; base64: string } | undefined
+    if (content.ok && content.value.kind !== 'text') {
+      const downloaded = await this.#downloadInboundMedia(m, content.value.kind)
+      if (this.#killed()) return
+      if (downloaded) media = downloaded
+      else if (isManualSelf) fallbackManualText = manualMediaFallbackText(m)
+      else return
+    }
+
+    const rawChats = isGroup ? [chatJid] : [rawPeer, ...(isUserJid(altPeer) ? [altPeer] : [])]
+    const segments = content.ok
+      ? inboundSegments(
+          this.#o.account,
+          chat,
+          fallbackManualText !== undefined ? { ...content.value, text: fallbackManualText } : content.value,
+          store,
+          rawChats,
+          media,
+        )
+      : [{ type: 'text' as const, data: fallbackManualText! }]
+    if (!segments.length) return
 
     // Save the dedupe key before forwarding. After a crash MaiBot may miss this message, but it will not get it twice and reply twice.
-    if (!isGroup) store.noteDm(sender, raw)
+    if (!isGroup && !isManualSelf) store.noteDm(chat, rawPeer)
     store.markSeen(id)
     store.save()
     this.#quotes.set(id, m)
@@ -448,20 +589,72 @@ export class Adapter {
       this.#log('drop', { reason: 'maibot-down' })
       return
     }
+    const time = content.ok ? content.value.time : Math.floor(this.#now() / 1000)
     await this.#o.mai.send(
       inboundFrame({
         account: this.#o.account,
         id,
-        time: content.value.time,
+        time,
         ...(group ? { group } : {}),
         sender,
         nickname: m.pushName,
         segments,
+        ...(isManualSelf ? { manualSelf: true, ...(!isGroup ? { peer: chat } : {}) } : {}),
       }),
     )
     // Private chats are logged without the person's id.
-    this.#log('inbound', { ...(isGroup ? { group: chatJid } : { chat: 'private' }), segments: segments.length })
-    return k
+    this.#log('inbound', {
+      ...(isGroup ? { group: chatJid } : { chat: 'private' }),
+      segments: segments.length,
+      ...(media ? { media: media.type } : {}),
+      ...(isManualSelf ? { manual: true } : {}),
+    })
+    return isManualSelf ? undefined : k
+  }
+
+  async #downloadInboundMedia(
+    m: WAMessage,
+    kind: 'image' | 'emoji',
+  ): Promise<{ type: 'image' | 'emoji'; base64: string } | undefined> {
+    if (!this.#o.downloadMedia) {
+      this.dropped.media++
+      this.#log('drop', { reason: 'media-unsupported' })
+      return undefined
+    }
+    let buf: Buffer
+    try {
+      buf = await this.#o.downloadMedia(m, MAX_IMAGE_BYTES, MEDIA_DOWNLOAD_TIMEOUT_MS)
+    } catch (e) {
+      this.dropped.media++
+      this.#log('drop', { reason: 'media-download-failed', ...classifyMediaError(e) })
+      return undefined
+    }
+    if (!buf.length || buf.length > MAX_IMAGE_BYTES) {
+      this.dropped.media++
+      this.#log('drop', { reason: 'media-too-large' })
+      return undefined
+    }
+    if (!detectImageMime(buf)) {
+      this.dropped.media++
+      this.#log('drop', { reason: 'media-invalid' })
+      return undefined
+    }
+    return { type: kind, base64: buf.toString('base64') }
+  }
+
+  #noteManual(chat: string): void {
+    const now = this.#now()
+    const prev = this.#lastManualAt.get(chat) ?? 0
+    this.#lastManualAt.delete(chat)
+    this.#lastManualAt.set(chat, Math.max(prev, now))
+    const gen = (this.#manualGen.get(chat) ?? 0) + 1
+    this.#manualGen.delete(chat)
+    this.#manualGen.set(chat, gen)
+    while (this.#lastManualAt.size > MANUAL_TRACK_MAX) {
+      const oldest = this.#lastManualAt.keys().next().value!
+      this.#lastManualAt.delete(oldest)
+      this.#manualGen.delete(oldest)
+    }
   }
 
   /** Link a verified LID and PN pair and save it at once, so it survives even if this message is dropped later. */
@@ -484,7 +677,7 @@ export class Adapter {
   }
 
   // outbound
-  async deliver(raw: unknown, arrived: number = this.#now()): Promise<void> {
+  async deliver(raw: unknown, arrived: number = this.#now(), manualGen?: number, qkey?: string): Promise<void> {
     const reject = (reason: string) => {
       this.#log('reject', { reason })
     }
@@ -503,22 +696,27 @@ export class Adapter {
       if (parsed.reason !== 'custom') reject(parsed.reason)
       return
     }
-    const plan: Planned = { ...parsed.value, arrived }
+    const gen = manualGen ?? this.#manualGen.get(parsed.value.group) ?? 0
+    const plan: Planned = { ...parsed.value, arrived, manualGen: gen }
     const why = this.#blocked(plan)
     if (why) return reject(why)
     const quoted = plan.quoteKey ? this.#quotes.get(plan.quoteKey) : undefined // unknown or expired quote: send as plain text
 
     const rkey = `${plan.group}|${plan.mid}`
     if (store.outbound(rkey)) return reject('duplicate')
-    return this.#transmit(plan, rkey, quoted, chatQueueKey(raw), false)
+    const queueKey = qkey ?? (plan.private ? `p|${plan.group}` : `g|${plan.group}`)
+    return this.#transmit(plan, rkey, quoted, queueKey, false)
   }
 
   /** Why a planned send may not go out now, or undefined. Shared by the first attempt and the late retry. */
-  #blocked(plan: SendPlan): string | undefined {
+  #blocked(plan: Planned): string | undefined {
     if (this.#killed()) return 'kill-switch'
     // Groups need membership confirmed on this connection. Private replies need only the verified identity.
     if (plan.private ? !this.whatsappVerified : !this.sendsEnabled.has(plan.group)) return 'sends-disabled'
     if (this.pausedUntil > this.#now()) return 'account-restricted'
+    if ((this.#manualGen.get(plan.group) ?? 0) !== plan.manualGen) return 'human-takeover'
+    const manualAt = this.#lastManualAt.get(plan.group)
+    if (manualAt !== undefined && plan.time * 1000 < manualAt) return 'human-takeover'
     return undefined
   }
 
@@ -553,12 +751,26 @@ export class Adapter {
     const wa = this.#wa
     if (!wa) return reject('whatsapp-down')
 
+    // Pre-allocate the stanza ID when available so any in-flight or post-timeout notify echo is recognized as our own send.
+    const rawId = this.#o.nextMessageId?.()
+    const stanzaId = rawId && STANZA_ID.test(rawId) ? rawId : undefined
+    const reservedActual = stanzaId ? this.#key(plan.group, this.#o.account, stanzaId) : undefined
     // Save the reservation before sending. If the send times out we cannot tell whether it posted, so this id is not sent again.
-    store.setOutbound(rkey, 'reserved', undefined, retry ? true : undefined)
+    store.setOutbound(rkey, 'reserved', reservedActual, retry ? true : undefined)
     store.save()
     const where = plan.private ? 'private' : plan.group // logs never carry a person's id
-    const content = { text: plan.text, ...(plan.mentions.length ? { mentions: plan.mentions } : {}) }
-    const sending = wa.sendMessage(plan.to, content, quoted ? { quoted } : {})
+    const content: WaSendContent = plan.media
+      ? plan.media.kind === 'sticker'
+        ? { sticker: plan.media.data }
+        : {
+            image: plan.media.data,
+            mimetype: plan.media.mimetype,
+            ...(plan.text ? { caption: plan.text } : {}),
+            ...(plan.mentions.length ? { mentions: plan.mentions } : {}),
+          }
+      : { text: plan.text, ...(plan.mentions.length ? { mentions: plan.mentions } : {}) }
+    const sendOpts = { ...(quoted ? { quoted } : {}), ...(stanzaId ? { messageId: stanzaId } : {}) }
+    const sending = wa.sendMessage(plan.to, content, sendOpts)
     let result: WAMessage | undefined
     try {
       result = await withTimeout(sending, this.#o.sendTimeoutMs)
@@ -572,6 +784,7 @@ export class Adapter {
       group: where,
       mentions: plan.mentions.length,
       quoted: !!quoted,
+      ...(plan.media ? { media: plan.media.kind } : {}),
       ...this.#timing(plan),
       ...(retry ? { retry: true } : {}),
     })
@@ -614,32 +827,42 @@ export class Adapter {
     qkey: string,
   ): void {
     const where = plan.private ? 'private' : plan.group
-    let open = true
+    // Keep retry state in a clearable box so large media buffers are released promptly when the watch window expires.
+    let pending: { plan: Planned; quoted: WAMessage | undefined; qkey: string } | undefined = { plan, quoted, qkey }
     const timer = setTimeout(() => {
-      open = false
+      pending = undefined
     }, LATE_WATCH_MS)
     timer.unref()
-    const live = () => open && this.#o.store.outbound(rkey)?.status === 'uncertain'
     const settle = async (): Promise<void> => {
       let result: WAMessage | undefined
       try {
         result = await sending
       } catch (e) {
         clearTimeout(timer)
-        if (!live()) return
-        this.#o.store.setOutbound(rkey, 'failed')
+        const state = pending
+        pending = undefined
+        if (!state || this.#o.store.outbound(rkey)?.status !== 'uncertain') return
+        this.#o.store.setOutbound(rkey, 'failed', this.#o.store.outbound(rkey)?.actual)
         this.#o.store.save()
         this.#log('send-failed-late', { group: where, reason: errMessage(e) })
-        this.#retryLate(plan, rkey, quoted, qkey)
+        this.#retryLate(state.plan, rkey, state.quoted, state.qkey)
         return
       }
       clearTimeout(timer)
-      if (!live()) return
-      if (!this.#recordSent(plan, rkey, result)) {
+      const state = pending
+      pending = undefined
+      if (!state || this.#o.store.outbound(rkey)?.status !== 'uncertain') return
+      if (!this.#recordSent(state.plan, rkey, result)) {
         this.#log('send-uncertain', { group: where, reason: 'late-no-confirmed-id' })
         return
       }
-      this.#log('sent-late', { group: where, mentions: plan.mentions.length, quoted: !!quoted, ...this.#timing(plan) })
+      this.#log('sent-late', {
+        group: where,
+        mentions: state.plan.mentions.length,
+        quoted: !!state.quoted,
+        ...(state.plan.media ? { media: state.plan.media.kind } : {}),
+        ...this.#timing(state.plan),
+      })
     }
     settle().catch(e => this.#log('error', { message: errMessage(e) }))
   }
@@ -663,7 +886,8 @@ export class Adapter {
     }
     const why = check()
     if (why) return skip(why)
-    const queued = this.#outQ.push(qkey, async () => {
+    const bytes = plan.media ? plan.media.data.length : Buffer.byteLength(plan.text)
+    const queued = this.#outQ.push(qkey, bytes, async () => {
       const again = check() // the world may have changed while the job waited in the queue
       if (again) return skip(again)
       this.#log('send-retry', { group: plan.private ? 'private' : plan.group })
@@ -679,28 +903,54 @@ export class Adapter {
   }
 
   #uncertain(rkey: string, group: string, reason: string): void {
-    this.#o.store.setOutbound(rkey, 'uncertain')
+    const existingActual = this.#o.store.outbound(rkey)?.actual
+    this.#o.store.setOutbound(rkey, 'uncertain', existingActual)
     this.#o.store.save()
     this.#log('send-uncertain', { group, reason })
   }
 }
 
-/** A parsed reply plus the time (ms) the frame reached the adapter. */
-type Planned = SendPlan & { arrived: number }
+/** A parsed reply plus arrival timing and takeover generation captured when the frame entered the adapter. */
+type Planned = SendPlan & { arrived: number; manualGen: number }
 
-/** Queue key for a frame: the destination chat. Frames that name no chat share one queue and are rejected there. */
-function chatQueueKey(raw: unknown): string {
+function frameByteSize(raw: unknown): number {
+  if (Buffer.isBuffer(raw)) return raw.length
+  if (typeof raw === 'string') return Buffer.byteLength(raw)
+  return 0
+}
+
+/** Queue key and chat id for a frame. Frames that name no chat share one queue and are rejected there. */
+function chatQueueTarget(raw: unknown): { key: string; chat: string } {
   try {
     const text = typeof raw === 'string' ? raw : Buffer.isBuffer(raw) ? raw.toString('utf8') : ''
     const info = JSON.parse(text)?.message_info
     const group = info?.group_info?.group_id
-    if (typeof group === 'string') return `g|${group}`
+    if (typeof group === 'string') return { key: `g|${group}`, chat: group }
     const user = info?.receiver_info?.user_info?.user_id
-    if (typeof user === 'string') return `p|${user}`
+    if (typeof user === 'string') return { key: `p|${user}`, chat: user }
   } catch {
     // not a routable frame
   }
-  return ''
+  return { key: '', chat: '' }
+}
+
+function manualMediaFallbackText(m: WAMessage): string {
+  const img = m.message?.imageMessage
+  if (img) {
+    const caption = typeof img.caption === 'string' ? img.caption.trim() : ''
+    return caption ? `[图片] ${caption}` : '[图片]'
+  }
+  return '[表情包]'
+}
+
+function classifyMediaError(e: unknown): { category: string; status?: number } {
+  const msg = e instanceof Error ? e.message.toLowerCase() : ''
+  const statusRaw =
+    (e as { output?: { statusCode?: unknown }; status?: unknown } | null)?.output?.statusCode ??
+    (e as { status?: unknown } | null)?.status
+  const status = typeof statusRaw === 'number' && Number.isInteger(statusRaw) ? statusRaw : undefined
+  const category = msg.includes('timeout') ? 'timeout' : msg.includes('size limit') ? 'size-limit' : 'download-error'
+  return status !== undefined ? { category, status } : { category }
 }
 
 class SendTimeout extends Error {

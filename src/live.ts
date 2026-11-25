@@ -2,8 +2,8 @@
 // The Baileys factories are passed in so tests can drive reconnects with a fake socket.
 import { chmodSync, lstatSync, mkdirSync, readdirSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
-import { jidNormalizedUser, proto } from 'baileys'
-import { Adapter, redact, type GroupMeta, type Log, type WaSocket } from './adapter.ts'
+import { generateMessageIDV2, jidNormalizedUser, proto, type WAMessage } from 'baileys'
+import { Adapter, redact, type GroupMeta, type Log, type MediaDownloader, type WaSocket } from './adapter.ts'
 import type { Config } from './config.ts'
 import { MaiClient } from './maibot.ts'
 import { createWaProxyTransport } from './proxy.ts'
@@ -30,13 +30,27 @@ type LiveSocket = Omit<WaSocket, 'groupMetadata'> & {
   user?: { id: string; lid?: string }
   authState?: { creds?: { registered?: boolean } }
   groupMetadata(jid: string): Promise<GroupMeta>
+  updateMediaMessage?(msg: WAMessage): Promise<WAMessage>
   requestPairingCode?(phone: string): Promise<string>
   end(err?: Error): void
 }
 
+type MediaStream = AsyncIterable<Uint8Array> & {
+  destroy?: (err?: Error) => void
+  on?: (event: string, fn: (...args: unknown[]) => void) => unknown
+}
+
+type DownloadMediaFn = (
+  message: WAMessage,
+  type: 'stream',
+  options: Record<string, unknown>,
+  ctx?: { logger: unknown; reuploadRequest: (m: WAMessage) => Promise<WAMessage> },
+) => Promise<MediaStream>
+
 export type LiveDeps = {
   useMultiFileAuthState(dir: string): Promise<{ state: unknown; saveCreds(): Promise<void> }>
   makeWASocket(opts: Record<string, unknown>): LiveSocket
+  downloadMediaMessage?: DownloadMediaFn
   maiClient?: (
     o: ConstructorParameters<typeof MaiClient>[0],
   ) => Pick<MaiClient, 'connected' | 'send' | 'start' | 'stop'>
@@ -46,6 +60,59 @@ export type LiveDeps = {
   /** Test hook: how long to wait for in-flight work after the drain. */
   closeGraceMs?: number
   onPairingCode?: (code: string) => void
+}
+
+function destroyQuietly(stream: MediaStream | undefined): void {
+  if (!stream) return
+  stream.on?.('error', () => {})
+  stream.destroy?.()
+}
+
+/** Read a decrypted media stream with strict byte and time bounds, destroying the stream cleanly on overflow or timeout. */
+export async function readBoundedMedia(
+  open: (signal: AbortSignal) => Promise<MediaStream>,
+  maxBytes: number,
+  timeoutMs: number,
+): Promise<Buffer> {
+  const ac = new AbortController()
+  let stream: MediaStream | undefined
+  let timedOut = false
+  let timer: NodeJS.Timeout | undefined
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true
+      ac.abort()
+      destroyQuietly(stream)
+      reject(new Error('media download timeout'))
+    }, timeoutMs)
+  })
+  const readAll = async (): Promise<Buffer> => {
+    stream = await open(ac.signal)
+    if (timedOut) {
+      destroyQuietly(stream)
+      throw new Error('media download timeout')
+    }
+    const chunks: Buffer[] = []
+    let total = 0
+    for await (const part of stream) {
+      const buf = Buffer.isBuffer(part) ? part : Buffer.from(part)
+      total += buf.length
+      if (total > maxBytes) {
+        destroyQuietly(stream)
+        throw new Error('media exceeds size limit')
+      }
+      chunks.push(buf)
+    }
+    return Buffer.concat(chunks, total)
+  }
+  const reading = readAll()
+  // Avoid unhandled rejections if destroying the stream rejects reading after timeout already won the race.
+  reading.catch(() => {})
+  try {
+    return await Promise.race([reading, timeout])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 // Files each directory may hold. Anything else means the path is shared, so the adapter refuses to chmod it.
@@ -116,6 +183,22 @@ export async function runLive(
       onFrame: d => adapter.onFrame(d),
       onFatal: reason => void stop(reason),
     })
+    proxy = createWaProxyTransport(cfg.proxy)
+    const downloadMedia: MediaDownloader | undefined = deps.downloadMediaMessage
+      ? (message, maxBytes, timeoutMs) => {
+          const dl = deps.downloadMediaMessage!
+          const cur = sock
+          const ctx = cur?.updateMediaMessage
+            ? { logger: baileysLogger(log), reuploadRequest: (m: WAMessage) => cur.updateMediaMessage!(m) }
+            : undefined
+          return readBoundedMedia(
+            signal =>
+              dl(message, 'stream', { options: { ...(proxy ? { dispatcher: proxy.dispatcher } : {}), signal } }, ctx),
+            maxBytes,
+            timeoutMs,
+          )
+        }
+      : undefined
     const adapter: Adapter = new Adapter({
       ...cfg,
       account: cfg.botJid,
@@ -124,6 +207,8 @@ export async function runLive(
       store,
       mai,
       log,
+      nextMessageId: () => generateMessageIDV2(cfg.botJid),
+      ...(downloadMedia ? { downloadMedia } : {}),
     })
 
     const { state, saveCreds } = await deps.useMultiFileAuthState(cfg.authDir)
@@ -140,7 +225,7 @@ export async function runLive(
       const self = s.user?.id ? jidNormalizedUser(s.user.id) : ''
       if (self !== cfg.botJid) throw new Fatal('connected identity does not match WA_BOT_JID')
       const selfLid = s.user?.lid ? jidNormalizedUser(s.user.lid) : undefined
-      if (selfLid) store.link(selfLid, cfg.botJid)
+      if (selfLid) store.setSelfLid(selfLid)
     }
 
     // Membership: reload each group's member list. Returns false if a newer socket took over meanwhile.
@@ -174,7 +259,6 @@ export async function runLive(
       return true
     }
 
-    proxy = createWaProxyTransport(cfg.proxy)
     const connect = (): void => {
       if (stopping) return
       const s = deps.makeWASocket({

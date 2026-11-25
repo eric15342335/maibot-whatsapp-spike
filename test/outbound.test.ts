@@ -122,7 +122,7 @@ test('invalid account/platform/group/receiver/frames and mixed segments rejected
   await out(
     frame('a7', A, [
       { type: 'text', data: 'partial' },
-      { type: 'image', data: 'base64' },
+      { type: 'voice', data: 'base64' },
     ]),
   )
   await out(frame('a8', A, [{ type: 'text', data: '   ' }]))

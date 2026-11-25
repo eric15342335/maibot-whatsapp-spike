@@ -15,6 +15,7 @@ type Outbound = { status: OutboundStatus; actual?: string; at: number; byMid?: t
 type State = {
   v: 1
   account: string
+  selfLids?: string[] // verified LIDs belonging to the bot's own account, independent of canon conflicts
   canon: Record<string, string> // jid -> stable canonical id (first assignment wins)
   pairs: Record<string, string> // lid -> pn (verified only)
   members: Record<string, Record<string, string>> // group -> canonical -> raw jid in group addressing mode
@@ -55,7 +56,7 @@ export class Store implements Directory {
       }
     }
     this.s.canon[account] = account
-    if (opts.selfLid) this.link(opts.selfLid, account)
+    if (opts.selfLid) this.setSelfLid(opts.selfLid)
   }
 
   // identity
@@ -101,8 +102,25 @@ export class Store implements Directory {
     return this.s.pairs[lid]
   }
 
+  /** Record a verified LID for our own account, independent of canonical-id conflicts. */
+  setSelfLid(lid: string): void {
+    if (!LID_JID.test(lid)) return
+    const list = (this.s.selfLids ??= [])
+    if (!list.includes(lid)) list.push(lid)
+    this.link(lid, this.s.account)
+  }
+
+  hasSelfLid(): boolean {
+    return (this.s.selfLids?.length ?? 0) > 0 || this.partner(this.s.account) !== undefined
+  }
+
   isSelf(jid: string): boolean {
-    return this.canonical(jid) === this.s.account
+    return (
+      jid === this.s.account ||
+      (this.s.selfLids?.includes(jid) ?? false) ||
+      this.s.canon[jid] === this.s.account ||
+      this.partner(jid) === this.s.account
+    )
   }
 
   // members
@@ -159,6 +177,15 @@ export class Store implements Directory {
   ownActual(chat: string, mid: string): string | undefined {
     const o = this.s.outbound[`${chat}|${mid}`]
     return o?.status === 'sent' ? o.actual : undefined
+  }
+
+  /** True if this WhatsApp key belongs to a message this adapter sent to `chat`. */
+  isOwnActual(chat: string, key: string): boolean {
+    const prefix = `${chat}|`
+    for (const [k, o] of Object.entries(this.s.outbound)) {
+      if (o.actual === key && k.startsWith(prefix)) return true
+    }
+    return false
   }
 
   /** The id MaiBot uses for a message with this WhatsApp key, or undefined if this adapter never forwarded or sent it. */

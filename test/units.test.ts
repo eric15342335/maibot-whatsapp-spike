@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import type { WAMessage } from 'baileys'
 import { ConfigError, DEFAULT_LIMITS, loadConfig } from '../src/config.ts'
 import { Store } from '../src/store.ts'
-import { inboundFrame, inboundSegments, parseOutbound, readText, type OutboundPolicy } from '../src/translate.ts'
+import { inboundFrame, inboundSegments, parseOutbound, readInbound, type OutboundPolicy } from '../src/translate.ts'
 import { A, B, BOT, HUMAN, HUMAN_LID, K, NOW, NOW_S, OTHER, frame } from './helpers.ts'
 
 // config
@@ -198,16 +198,24 @@ const wa = (message: unknown, ts: unknown = NOW_S) =>
   ({ key: {}, message, messageTimestamp: ts }) as unknown as WAMessage
 const reason = (r: { ok: boolean; reason?: string }) => (r.ok ? 'ok' : r.reason)
 
-test('readText: accepts plain text only, inside size and time limits', () => {
+test('readInbound: accepts text, images and stickers inside size and time limits', () => {
   const long = { toNumber: () => NOW_S }
   const cases: [WAMessage, string][] = [
-    [wa(null), 'not-text'],
-    [wa('text'), 'not-text'],
-    [wa({}), 'not-text'],
-    [wa({ imageMessage: {} }), 'not-text'],
-    [wa({ conversation: 'hi', imageMessage: {} }), 'not-text'],
+    [wa(null), 'unsupported'],
+    [wa('text'), 'unsupported'],
+    [wa({}), 'unsupported'],
+    [wa({ videoMessage: {} }), 'unsupported'],
+    [wa({ imageMessage: { mimetype: 'image/png' } }), 'ok'],
+    [wa({ imageMessage: { mimetype: 'image/svg+xml' } }), 'unsupported'],
+    [wa({ imageMessage: { viewOnce: true } }), 'unsupported'],
+    [wa({ imageMessage: { fileLength: 8 * 1024 * 1024 + 1 } }), 'media-too-large'],
+    [wa({ imageMessage: { caption: 'x'.repeat(LIMIT + 1) } }), 'too-long'],
+    [wa({ imageMessage: { contextInfo: { expiration: 86400 } } }), 'disappearing'],
+    [wa({ stickerMessage: { mimetype: 'image/webp' } }), 'ok'],
+    [wa({ stickerMessage: { isLottie: true } }), 'unsupported'],
+    [wa({ conversation: 'hi', imageMessage: {} }), 'unsupported'],
     [wa({ conversation: 'hi', imageMessage: null }), 'ok'],
-    [wa({ conversation: 'hi', messageContextInfo: {} }), 'ok'],
+    [wa({ conversation: 'hi', messageContextInfo: {}, senderKeyDistributionMessage: {} }), 'ok'],
     [wa({ extendedTextMessage: { text: 'hi', contextInfo: { expiration: 86400 } } }), 'disappearing'],
     [wa({ extendedTextMessage: { text: 'hi' } }), 'ok'],
     [wa({ conversation: '   ' }), 'empty'],
@@ -221,9 +229,9 @@ test('readText: accepts plain text only, inside size and time limits', () => {
     [wa({ conversation: 'hi' }, NOW_S - 121), 'stale'],
     [wa({ conversation: 'hi' }, long), 'ok'],
   ]
-  for (const [m, want] of cases) assert.equal(reason(readText(m, LIMIT, 120, NOW_S)), want, JSON.stringify(m))
-  const r = readText(wa({ conversation: 'hi' }, long), LIMIT, 120, NOW_S)
-  assert.ok(r.ok && r.value.time === NOW_S)
+  for (const [m, want] of cases) assert.equal(reason(readInbound(m, LIMIT, 120, NOW_S)), want, JSON.stringify(m))
+  const r = readInbound(wa({ conversation: 'hi' }, long), LIMIT, 120, NOW_S)
+  assert.ok(r.ok && r.value.time === NOW_S && r.value.kind === 'text')
 })
 
 test('inboundSegments: replies only to known same-group messages; mentions are deduped and checked', () => {
@@ -302,7 +310,7 @@ test('parseOutbound: rejects each unsafe frame with its own reason', () => {
   const cases: [unknown, string][] = [
     [42, 'frame'],
     [null, 'frame'],
-    ['x'.repeat(65537), 'frame'],
+    [out([{ type: 'text', data: 'x'.repeat(65537) }]), 'frame'],
     ['{nope', 'json'],
     [custom, 'custom'],
     [out([T], { platform: 'qq' }), 'platform'],
@@ -327,7 +335,8 @@ test('parseOutbound: rejects each unsafe frame with its own reason', () => {
     ],
     [out([T, { type: 'at', data: 5 }]), 'mention'],
     [out([T, { type: 'at', data: OTHER }]), 'mention-unverified'],
-    [out([T, { type: 'image', data: 'x' }]), 'unsupported-segment'],
+    [out([T, { type: 'image', data: 'x' }]), 'invalid-media'],
+    [out([T, { type: 'voice', data: 'AAAA' }]), 'unsupported-segment'],
     [out([T, null]), 'unsupported-segment'],
     [out([{ type: 'text', data: '  ' }]), 'text'],
     [out([{ type: 'text', data: 'x'.repeat(LIMIT + 1) }]), 'text'],

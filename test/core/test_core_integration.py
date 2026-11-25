@@ -5,6 +5,7 @@ Outbound: actual PlatformIOManager legacy routing from configured bot.platforms 
 send_prepared_message_to_platform -> fake maim_message transport -> adapter -> fake WhatsApp socket.
 """
 
+import base64
 import json
 import subprocess
 from collections.abc import Iterator
@@ -17,7 +18,13 @@ from maim_message import MessageBase
 import src.chat.message_receive.uni_message_sender as sender
 from src.chat.message_receive.message import SessionMessage
 from src.chat.utils import utils as chat_utils
-from src.common.data_models.message_component_data_model import AtComponent, ReplyComponent, TextComponent
+from src.common.data_models.message_component_data_model import (
+    AtComponent,
+    EmojiComponent,
+    ImageComponent,
+    ReplyComponent,
+    TextComponent,
+)
 from src.config.config import global_config
 from src.platform_io.manager import PlatformIOManager
 from src.platform_io.route_key_factory import RouteKeyFactory
@@ -57,8 +64,17 @@ class AdapterBridge:
 
     def close(self) -> None:
         assert self.p.stdin is not None
-        self.p.stdin.close()
-        self.p.wait(timeout=10)
+        assert self.p.stdout is not None
+        try:
+            self.p.stdin.close()
+            rc = self.p.wait(timeout=10)
+            assert rc == 0, f"bridge exited with status {rc}"
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            self.p.wait(timeout=5)
+            raise
+        finally:
+            self.p.stdout.close()
 
 
 class FakeTransport:
@@ -241,4 +257,69 @@ async def test_without_bot_platforms_no_whatsapp_route(monkeypatch: pytest.Monke
     manager = PlatformIOManager()
     await manager.ensure_send_pipeline_ready()
     assert manager.resolve_drivers(RouteKey("whatsapp", BOT)) == []
+    await manager.stop()
+
+
+def _build_media_outbound(mid: str, now_t: float, seg: Json, label: str) -> SessionMessage:
+    out: Json = {
+        "message_info": {
+            "platform": "whatsapp",
+            "message_id": mid,
+            "time": now_t,
+            "group_info": {"platform": "whatsapp", "group_id": A, "group_name": "测试群A"},
+            "user_info": {"platform": "whatsapp", "user_id": BOT, "user_nickname": "小鲸"},
+            "additional_config": {},
+        },
+        "message_segment": {"type": "seglist", "data": [seg]},
+    }
+    reply_msg: SessionMessage = SessionMessage.from_maim_message(
+        MessageBase.from_dict(out), route_key=RouteKey("whatsapp", BOT)
+    )
+    reply_msg.processed_plain_text = label
+    return reply_msg
+
+
+def _decode_inbound_media(frames: list[Json]) -> tuple[str, str]:
+    assert len(frames) == 2
+    (img_msg, _), (stk_msg, _) = (to_session(f) for f in frames)
+    img_comp, cap_comp = img_msg.raw_message.components
+    assert isinstance(img_comp, ImageComponent)
+    assert img_comp.binary_data.startswith(b"\x89PNG\r\n\x1a\n")
+    assert isinstance(cap_comp, TextComponent)
+    assert cap_comp.text == "看图"
+    (emoji_comp,) = stk_msg.raw_message.components
+    assert isinstance(emoji_comp, EmojiComponent)
+    assert emoji_comp.binary_data[:4] == b"RIFF"
+    assert emoji_comp.binary_data[8:12] == b"WEBP"
+    return (
+        base64.b64encode(img_comp.binary_data).decode(),
+        base64.b64encode(emoji_comp.binary_data).decode(),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("configured")
+async def test_image_and_emoji_round_trip(bridge: AdapterBridge, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Inbound WhatsApp image and sticker become ImageComponent / EmojiComponent, and outbound ones deliver back."""
+    frames = bridge.call(op="media")["frames"]
+    img_b64, stk_b64 = _decode_inbound_media(frames)
+
+    transport = FakeTransport()
+    monkeypatch.setattr(sender, "get_global_api", lambda: transport)
+    manager = PlatformIOManager()
+    await manager.ensure_send_pipeline_ready()
+    now_t = frames[0]["message_info"]["time"]
+    for mid, label, seg in (
+        ("mai-img-1", "[图片]", {"type": "image", "data": img_b64}),
+        ("mai-stk-1", "[表情包]", {"type": "emoji", "data": stk_b64}),
+    ):
+        batch = await manager.send_message(_build_media_outbound(mid, now_t, seg, label), RouteKey("whatsapp", BOT))
+        assert [r.status for r in batch.receipts] == [DeliveryStatus.SENT], [r.error for r in batch.receipts]
+
+    assert bridge.call(op="deliver", frame=transport.captured[0])["sends"] == [
+        {"group": A, "content": {"image_b64": img_b64, "mimetype": "image/png"}, "quoted": None}
+    ]
+    assert bridge.call(op="deliver", frame=transport.captured[1])["sends"] == [
+        {"group": A, "content": {"sticker_b64": stk_b64}, "quoted": None}
+    ]
     await manager.stop()

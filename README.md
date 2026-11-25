@@ -1,6 +1,6 @@
 # MaiBot WhatsApp group adapter
 
-Bridges allowlisted WhatsApp groups, and private chats when `WA_PRIVATE_CHATS=1`, to MaiBot's maim gateway through Baileys. It carries text, mentions and quotes.
+Bridges allowlisted WhatsApp groups, and private chats when `WA_PRIVATE_CHATS=1`, to MaiBot's maim gateway through Baileys. It carries text, mentions, quotes, images, stickers, and manual messages typed by the account owner.
 
 **Status: pilot candidate, not production-ready.** Every test so far ran offline. No WhatsApp session has been opened. See [Limitations](#limitations).
 
@@ -131,7 +131,8 @@ Both directions deliver each message at most once.
 ## Limitations
 
 - The Baileys session code (`src/live.ts`) has run only against fakes.
-- Media, reactions, edits, view-once and disappearing messages are dropped. Private chats are off unless `WA_PRIVATE_CHATS=1`. With it on, anyone can DM the bot, and the bot replies only to people who messaged it first (it remembers up to 5000). Status, broadcast and channel messages are always dropped.
+- Text, mentions, quotes, raster images (JPEG, PNG, GIF, WebP up to 8 MiB), and non-Lottie stickers are forwarded; video, audio, documents, reactions, edits, view-once, disappearing, status, broadcast and channel messages are dropped. Outbound frames carry text, mentions, quotes, images, and emojis (standalone WebP emojis go out as WhatsApp stickers; other formats go out as images). Private chats are off unless `WA_PRIVATE_CHATS=1`. With it on, anyone can DM the bot, and the bot replies only to people who messaged it first (it remembers up to 5000).
+- Manual messages typed by the human behind the bot's WhatsApp account (from the phone or WhatsApp Web) in an allowlisted group or private chat are forwarded to MaiBot as self history (`wa_manual_self: true`) without sending read receipts or triggering a self-reply loop, and suppress stale in-flight or queued bot replies for that chat. Note-to-Self DMs remain ignored.
 - The bot sends read receipts (blue ticks) for every message it forwards to MaiBot, in groups and private chats. Set `WA_READ_RECEIPTS=0` to turn that off. Dropped messages are never marked read.
 - When someone quotes a message the adapter does not know, the quoted text (plain or extended text only, cut at 200 characters) is put in front of the message as `[回复了一条作者未核验的消息: <text>] `, MaiBot's own wording for a reply whose author it cannot verify. The text is never logged.
 - The quote cache is in memory. After a restart, replies to older messages go out without the quote.

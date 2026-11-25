@@ -83,7 +83,7 @@ export class MaiClient implements MaiLink {
       agent: this.agent,
       headers: { authorization: this.o.token, platform: 'whatsapp' },
       handshakeTimeout: this.o.connectTimeoutMs ?? 5000,
-      maxPayload: 256 * 1024,
+      maxPayload: 16 * 1024 * 1024,
       followRedirects: false,
     })
     this.ws = ws
