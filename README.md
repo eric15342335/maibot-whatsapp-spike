@@ -12,7 +12,7 @@ Bridges allowlisted WhatsApp groups, and private chats when `WA_PRIVATE_CHATS=1`
    docker build -f Dockerfile.test -t maibot-wa-test .
    ```
 
-2. Run the Node checks (format, lint, types, unused code, 145 tests):
+2. Run the Node checks (format, lint, types, unused code, 159 tests):
 
    ```bash
    docker run --rm -v "$PWD:/work" -v mwa-node-modules:/work/node_modules maibot-wa-test sh -c 'bun install --frozen-lockfile && bun run check'
@@ -60,8 +60,10 @@ Lock files: `bun.lock` for Node, `uv.lock` for Python. In `pyproject.toml`, the 
 | `src/store.ts` | State on disk: phone number and LID pairs, group members, dedupe keys, outbound reservations |
 | `src/adapter.ts` | Inbound and outbound flow, queues, rate limits, kill switch |
 | `src/maibot.ts` | WebSocket client for the maim gateway |
+| `src/proxy.ts` | Outbound HTTP, HTTPS and SOCKS5 proxy transport for WhatsApp sockets and fetch |
 | `src/live.ts` | Baileys session: auth directory, pairing, identity and group checks, reconnects |
-| `src/main.ts` | Entry point. Exits unless given `--live` and `WA_LIVE_ACK` |
+| `src/groups.ts` | One-off pairing and group listing helper (`--list-groups`) |
+| `src/main.ts` | Entry point. Exits unless given `--live` or `--list-groups` and `WA_LIVE_ACK` |
 | `test/` | Offline tests |
 | `test/core/` | Core gate |
 | `test/fixtures/server.py` | Test-only MaiBot gateway with a fake brain. Do not deploy it |
@@ -75,6 +77,8 @@ Lock files: `bun.lock` for Node, `uv.lock` for Python. In `pyproject.toml`, the 
 3. In MaiBot, add the bot account to `bot.platforms`, for example `["whatsapp:<bot digits>@s.whatsapp.net"]`. Without this entry MaiBot has no WhatsApp send route and replies are dropped.
 
 The adapter reads only the process environment, never a file in the repo. A config error names the variable but not its value.
+
+To route WhatsApp connections through an outbound proxy (both `--live` and `--list-groups`), set `WA_PROXY` to an `http://`, `https://`, `socks5://` or `socks5h://` URL. When `WA_PROXY` is unset or empty, the adapter falls back to standard `HTTPS_PROXY` / `https_proxy` / `ALL_PROXY` / `all_proxy` (and `HTTP_PROXY` / `http_proxy` for plain HTTP) and honors `NO_PROXY` / `no_proxy`. The loopback connection to MaiBot (`MAIBOT_URL`) is always direct and never uses a proxy.
 
 ## Live pilot (operator only, about 30 minutes)
 

@@ -1,0 +1,16 @@
+# Native Linux Docker Engine override: maps host.docker.internal to the host gateway.
+# Do not merge into deploy/compose.yml: Docker Desktop already resolves host.docker.internal to IPv4,
+# and extra_hosts: host-gateway adds an IPv6 entry that breaks LLM calls on Docker Desktop.
+# adapter shares maibot's network namespace (and /etc/hosts) via network_mode: service:maibot,
+# so runtime extra_hosts belongs on maibot only; build.extra_hosts covers both image builds.
+services:
+  maibot:
+    build:
+      extra_hosts:
+        - "host.docker.internal:host-gateway"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+  adapter:
+    build:
+      extra_hosts:
+        - "host.docker.internal:host-gateway"
