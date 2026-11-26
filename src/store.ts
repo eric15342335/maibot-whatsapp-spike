@@ -29,6 +29,7 @@ const OUTBOUND_TTL_MS = 7 * 24 * 3600 * 1000
 const MAX_SEEN = 20000
 const MAX_OUTBOUND = 5000
 const MAX_DMS = 5000
+const MAX_MEMBER_GROUPS = 500
 
 export class Store implements Directory {
   readonly file: string | null
@@ -126,7 +127,10 @@ export class Store implements Directory {
   // members
   addMember(group: string, raw: string): string {
     const c = this.canonical(raw)
-    ;(this.s.members[group] ??= {})[c] = raw
+    const cur = this.s.members[group] ?? {}
+    delete this.s.members[group] // re-insert so oldest groups are trimmed first
+    cur[c] = raw
+    this.s.members[group] = cur
     return c
   }
   /** Drop a group's members before reloading them from metadata, so people who left can no longer be mentioned. */
@@ -214,6 +218,8 @@ export class Store implements Directory {
     )
     const dms = Object.keys(this.s.dms ?? {})
     for (const k of dms.slice(0, Math.max(0, dms.length - MAX_DMS))) delete this.s.dms![k]
+    const groups = Object.keys(this.s.members)
+    for (const g of groups.slice(0, Math.max(0, groups.length - MAX_MEMBER_GROUPS))) delete this.s.members[g]
     if (!this.file) return
     const tmp = this.file + '.tmp'
     const fd = openSync(tmp, 'w', 0o600)

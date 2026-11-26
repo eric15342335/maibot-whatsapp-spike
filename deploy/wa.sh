@@ -207,6 +207,7 @@ cmd_groups() { # LIVE: pairs on first use, then lists group ids. Pauses the adap
 cmd_add_group() { # LIVE: the bot starts reading and replying in this group
   [[ ${1:-} =~ ^[0-9-]+@g\.us$ ]] || die "usage: wa.sh add-group <digits>@g.us (ids from: wa.sh groups)"
   load_env
+  [[ ${WA_GROUPS// /} == "*" ]] && { say "already allowed (WA_GROUPS=*)"; return; }
   [[ ,$WA_GROUPS, == *",$1,"* ]] && { say "already allowed"; return; }
   set_var WA_GROUPS "${WA_GROUPS:+$WA_GROUPS,}$1"
   say "WA_GROUPS updated"
@@ -215,6 +216,7 @@ cmd_add_group() { # LIVE: the bot starts reading and replying in this group
 
 cmd_remove_group() {
   load_env
+  [[ ${WA_GROUPS// /} == "*" ]] && die "WA_GROUPS=* allows all groups; switch to an explicit allowlist to exclude a group"
   local target=${1:?usage: wa.sh remove-group <id>}
   local g
   g=$(tr ',' '\n' <<<"$WA_GROUPS" | awk -v drop="$target" '$0 != "" && $0 != drop' | paste -sd, -)

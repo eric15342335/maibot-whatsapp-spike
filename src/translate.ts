@@ -346,6 +346,7 @@ export type OutboundReject =
 export type OutboundPolicy = {
   account: string
   groups: ReadonlySet<string>
+  allGroups?: boolean
   maxTextLength: number
   maxAgeSec: number
   nowSec: number
@@ -382,7 +383,7 @@ export function parseOutbound(raw: unknown, p: OutboundPolicy): Result<SendPlan,
   const isPrivate = info.group_info == null
   if (!isPrivate) {
     group = to = info.group_info.group_id
-    if (typeof group !== 'string' || !p.groups.has(group)) return fail('group')
+    if (typeof group !== 'string' || (p.allGroups ? !GROUP_JID.test(group) : !p.groups.has(group))) return fail('group')
   } else {
     // A private reply names the person in receiver_info.user_info. Only people who messaged the bot can get one.
     const target = recv?.user_info?.user_id

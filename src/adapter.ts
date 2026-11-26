@@ -30,6 +30,7 @@ const METADATA_TIMEOUT_MS = 5000
 const META_TTL_MS = 1_800_000
 const MEDIA_DOWNLOAD_TIMEOUT_MS = 15_000
 const MANUAL_TRACK_MAX = 5000
+const GROUP_CACHE_MAX = 500
 // How long after a send timeout the adapter still watches the send promise for a late result.
 const LATE_WATCH_MS = 600_000
 
@@ -68,6 +69,8 @@ export interface MaiLink {
 export type AdapterOptions = Limits & {
   account: string
   groups: string[]
+  /** Allow every valid WhatsApp group JID (mutually exclusive with non-empty groups). */
+  allGroups?: boolean
   killFile?: string
   store: Store
   mai: MaiLink
@@ -217,9 +220,10 @@ export class Adapter {
   // Last timestamp (ms) and generation counter when the account owner manually sent a message in a chat.
   readonly #lastManualAt = new Map<string, number>()
   readonly #manualGen = new Map<string, number>()
-  // Group metadata, allowlisted groups only, so the size is bounded by the allowlist.
+  // Group metadata cache, bounded by GROUP_CACHE_MAX so all-groups mode stays capped.
   readonly #meta = new Map<string, { meta: GroupMeta; at: number }>()
   readonly #metaGen = new Map<string, number>()
+  #metaEpoch = 0
   readonly #inflight = new Map<string, Promise<GroupMeta | undefined>>()
   readonly #recentSends: number[] = []
   /** Earliest time the next send may start. Slots are reserved in one step, so chats cannot send together. */
@@ -228,8 +232,10 @@ export class Adapter {
   #receiptFailing = false
 
   constructor(o: AdapterOptions) {
-    if (!PN_JID.test(o.account) || !o.groups.length || !o.groups.every(g => GROUP_JID.test(g)))
-      throw new Error('invalid adapter config')
+    const validGroups = o.allGroups
+      ? o.groups.length === 0
+      : o.groups.length > 0 && o.groups.every(g => GROUP_JID.test(g))
+    if (!PN_JID.test(o.account) || !validGroups) throw new Error('invalid adapter config')
     this.#o = o
     this.#groups = new Set(o.groups)
     this.#log = o.log ?? (() => {})
@@ -290,35 +296,69 @@ export class Adapter {
     this.#wa = null
     // A new socket may have missed updates, so it starts from fresh metadata. Fetches still in flight are made stale.
     this.#meta.clear()
+    this.#names.clear()
     this.#inflight.clear()
-    for (const g of this.#groups) this.#metaGen.set(g, (this.#metaGen.get(g) ?? 0) + 1)
+    this.#metaGen.clear()
+    this.#metaEpoch++
+    if (this.#o.allGroups) this.sendsEnabled.clear()
+  }
+
+  #allowsGroup(jid: string): boolean {
+    return this.#o.allGroups ? GROUP_JID.test(jid) : this.#groups.has(jid)
   }
 
   /** Current version of a group's cache entry. Pass it to cacheGroup to drop a fetch that an update or detach overtook. */
   metaVersion(group: string): number {
-    return this.#metaGen.get(group) ?? 0
+    return this.#metaEpoch * 1_000_000 + (this.#metaGen.get(group) ?? 0)
   }
-  /** Store fetched metadata for an allowlisted group. Also feeds the group-name lookup. */
+  /** Store fetched metadata for an allowed group. Also feeds the group-name lookup and, in all-groups mode, membership. */
   cacheGroup(group: string, meta: GroupMeta, version?: number): void {
-    if (!this.#groups.has(group)) return
+    if (!this.#allowsGroup(group)) return
     if (version !== undefined && version !== this.metaVersion(group)) return
+    this.#meta.delete(group)
     this.#meta.set(group, { meta, at: this.#now() })
-    if (typeof meta.subject === 'string' && meta.subject.trim())
+    while (this.#meta.size > GROUP_CACHE_MAX) this.#meta.delete(this.#meta.keys().next().value!)
+    if (typeof meta.subject === 'string' && meta.subject.trim()) {
+      this.#names.delete(group)
       this.#names.set(group, { name: meta.subject.trim().slice(0, 100), at: this.#now() })
+      while (this.#names.size > GROUP_CACHE_MAX) this.#names.delete(this.#names.keys().next().value!)
+    }
+    if (this.#o.allGroups && Array.isArray(meta.participants)) {
+      const { store } = this.#o
+      store.resetMembers(group)
+      let member = false
+      for (const p of meta.participants) {
+        const id = normJid(p.id)
+        const lid = p.lid ? normJid(p.lid) : LID_JID.test(id) ? id : undefined
+        const pn = p.phoneNumber ? normJid(p.phoneNumber) : PN_JID.test(id) ? id : undefined
+        if (lid && pn) store.link(lid, pn)
+        if (store.isSelf(id)) member = true
+        else if (isUserJid(id)) store.addMember(group, id)
+      }
+      store.save()
+      if (member) this.sendsEnabled.add(group)
+      else this.sendsEnabled.delete(group)
+    }
   }
   /** Passed to Baileys as cachedGroupMetadata. On a miss the adapter fetches and caches, so Baileys does not repeat the fetch on every send. */
   readonly cachedGroupMetadata = async (jid: string): Promise<GroupMeta | undefined> => {
     const e = this.#meta.get(jid)
     if (e && this.#now() - e.at < META_TTL_MS) return e.meta
     if (e) this.#meta.delete(jid)
-    return this.#groups.has(jid) ? this.#load(jid) : undefined // undefined makes Baileys fetch it itself
+    return this.#allowsGroup(jid) ? this.#load(jid) : undefined // undefined makes Baileys fetch it itself
   }
   /** Drop the cached copy and fetch a fresh one in the background. */
   #refreshGroup(id: unknown): void {
-    if (typeof id !== 'string' || !this.#groups.has(id)) return
+    if (typeof id !== 'string' || !this.#allowsGroup(id)) return
+    const active = this.#meta.has(id) || this.#names.has(id) || this.#inflight.has(id) || this.sendsEnabled.has(id)
+    if (this.#o.allGroups && !active) return
     this.#meta.delete(id)
     this.#names.delete(id)
-    this.#metaGen.set(id, this.metaVersion(id) + 1)
+    if (this.#o.allGroups) this.sendsEnabled.delete(id)
+    const nextGen = (this.#metaGen.get(id) ?? 0) + 1
+    this.#metaGen.delete(id)
+    this.#metaGen.set(id, nextGen)
+    while (this.#metaGen.size > GROUP_CACHE_MAX) this.#metaGen.delete(this.#metaGen.keys().next().value!)
     this.#inflight.delete(id) // a fetch that started before this update must not be shared
     void this.#load(id)
   }
@@ -328,7 +368,8 @@ export class Adapter {
     if (running) return running
     const version = this.metaVersion(group)
     const p = this.#fetchMeta(group).then(meta => {
-      if (this.#inflight.get(group) === p) this.#inflight.delete(group)
+      if (this.#inflight.get(group) !== p) return undefined
+      this.#inflight.delete(group)
       if (meta) this.cacheGroup(group, meta, version)
       return meta
     })
@@ -476,7 +517,7 @@ export class Adapter {
       return undefined
     }
     const chatJid = k.remoteJid as string
-    if (kind === 'group' && !this.#groups.has(chatJid)) return undefined
+    if (kind === 'group' && !this.#allowsGroup(chatJid)) return undefined
     const { store } = this.#o
     const isGroup = kind === 'group'
 
@@ -670,9 +711,14 @@ export class Adapter {
     const cached = this.#names.get(group)
     if (cached && this.#now() - cached.at < NAME_TTL_MS) return cached.name
     let name = group
+    const version = this.metaVersion(group)
     const meta = await this.#load(group) // also caches the participants, so the next send does not fetch them
     if (typeof meta?.subject === 'string' && meta.subject.trim()) name = meta.subject.trim().slice(0, 100)
-    this.#names.set(group, { name, at: this.#now() })
+    if (version === this.metaVersion(group)) {
+      this.#names.delete(group)
+      this.#names.set(group, { name, at: this.#now() })
+      while (this.#names.size > GROUP_CACHE_MAX) this.#names.delete(this.#names.keys().next().value!)
+    }
     return name
   }
 
@@ -682,9 +728,28 @@ export class Adapter {
       this.#log('reject', { reason })
     }
     const { store } = this.#o
+    let targetGroup = qkey?.startsWith('g|') ? qkey.slice(2) : undefined
+    if (!targetGroup && this.#o.allGroups && this.whatsappVerified) {
+      try {
+        const text = typeof raw === 'string' ? raw : Buffer.isBuffer(raw) ? raw.toString('utf8') : ''
+        const g = JSON.parse(text)?.message_info?.group_info?.group_id
+        if (typeof g === 'string') targetGroup = g
+      } catch {
+        // invalid json will be rejected by parseOutbound
+      }
+    }
+    if (
+      this.#o.allGroups &&
+      this.whatsappVerified &&
+      targetGroup &&
+      GROUP_JID.test(targetGroup) &&
+      !this.sendsEnabled.has(targetGroup)
+    )
+      await this.#load(targetGroup)
     const parsed = parseOutbound(raw, {
       account: this.#o.account,
       groups: this.#groups,
+      allGroups: this.#o.allGroups,
       maxTextLength: this.#o.maxTextLength,
       maxAgeSec: this.#o.maxAgeSec,
       nowSec: this.#now() / 1000,
@@ -711,8 +776,13 @@ export class Adapter {
   /** Why a planned send may not go out now, or undefined. Shared by the first attempt and the late retry. */
   #blocked(plan: Planned): string | undefined {
     if (this.#killed()) return 'kill-switch'
-    // Groups need membership confirmed on this connection. Private replies need only the verified identity.
-    if (plan.private ? !this.whatsappVerified : !this.sendsEnabled.has(plan.group)) return 'sends-disabled'
+    // Groups need membership confirmed on this connection. Private replies and all-groups mode also require verified identity.
+    if (
+      plan.private
+        ? !this.whatsappVerified
+        : !this.sendsEnabled.has(plan.group) || (this.#o.allGroups && !this.whatsappVerified)
+    )
+      return 'sends-disabled'
     if (this.pausedUntil > this.#now()) return 'account-restricted'
     if ((this.#manualGen.get(plan.group) ?? 0) !== plan.manualGen) return 'human-takeover'
     const manualAt = this.#lastManualAt.get(plan.group)

@@ -252,8 +252,9 @@ export async function runLive(
         else log('group-not-member', { group: g })
       }
       store.save()
-      // With private chats on, the bot is still useful outside every group, so it keeps running.
-      if (!enabled.size && !cfg.privateChats) throw new Fatal('bot is not a member of any allowlisted group')
+      // With private chats or all-groups mode on, the bot does not need a static allowlist membership check.
+      if (!enabled.size && !cfg.privateChats && !cfg.allGroups)
+        throw new Fatal('bot is not a member of any allowlisted group')
       adapter.sendsEnabled.clear()
       for (const g of enabled) adapter.sendsEnabled.add(g)
       return true
@@ -301,6 +302,7 @@ export async function runLive(
             log(lock.isActive ? 'whatsapp-restricted' : 'whatsapp-restriction-lifted', { until: adapter.pausedUntil })
           }
           if (u?.connection === 'open') {
+            if (stopping || sock !== s) return
             checkIdentity(s)
             adapter.sendsEnabled.clear() // no group sends until membership is confirmed on this socket
             adapter.whatsappVerified = true // checkIdentity passed, so private replies may go out during the group checks
@@ -317,7 +319,7 @@ export async function runLive(
             }
             if (!current) return
             attempts = 0 // reset only after a verified connection, so a link that drops during checks still counts
-            log('whatsapp-open', { groups: adapter.sendsEnabled.size })
+            log('whatsapp-open', { groups: cfg.allGroups ? 'all' : adapter.sendsEnabled.size })
           }
           if (u?.connection === 'close') {
             if (sock !== s) return // an older socket; its replacement is already running

@@ -28,6 +28,8 @@ export type Config = Limits & {
   botJid: string
   botLid?: string
   groups: string[]
+  /** Allow every WhatsApp group the account belongs to (set via WA_GROUPS=*). */
+  allGroups: boolean
   maibotUrl: string
   maibotToken: string
   authDir: string
@@ -186,13 +188,21 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
   if (!PN_JID.test(botJid)) errors.push('WA_BOT_JID must be an exact canonical <digits>@s.whatsapp.net JID')
   const botLid = env.WA_BOT_LID || undefined
   if (botLid !== undefined && !LID_JID.test(botLid)) errors.push('WA_BOT_LID must be <digits>@lid when set')
-  const groups = (env.WA_GROUPS ?? '')
+  const rawGroups = (env.WA_GROUPS ?? '')
     .split(',')
     .map(s => s.trim())
     .filter(Boolean)
-  if (groups.length === 0) errors.push('WA_GROUPS must list at least one explicit group JID')
-  for (const g of groups) if (!GROUP_JID.test(g)) errors.push('WA_GROUPS contains an invalid group JID')
-  if (new Set(groups).size !== groups.length) errors.push('WA_GROUPS contains duplicates')
+  const allGroups = rawGroups.length === 1 && rawGroups[0] === '*'
+  const groups = allGroups ? [] : rawGroups
+  if (!allGroups) {
+    if (groups.length === 0) errors.push('WA_GROUPS must list at least one explicit group JID, or be *')
+    else if (groups.includes('*'))
+      errors.push('WA_GROUPS must be * alone or a comma-separated list of explicit group JIDs')
+    else {
+      for (const g of groups) if (!GROUP_JID.test(g)) errors.push('WA_GROUPS contains an invalid group JID')
+      if (new Set(groups).size !== groups.length) errors.push('WA_GROUPS contains duplicates')
+    }
+  }
   const maibotUrl = env.MAIBOT_URL ?? ''
   const m = MAIBOT_URL.exec(maibotUrl)
   if (!m || Number(m[2]) < 1 || Number(m[2]) > 65535)
@@ -224,6 +234,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     botJid,
     botLid,
     groups,
+    allGroups,
     maibotUrl,
     maibotToken,
     authDir,

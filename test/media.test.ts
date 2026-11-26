@@ -341,6 +341,7 @@ test('runLive wires proxy dispatcher into downloadMediaMessage for inbound image
     {
       botJid: BOT,
       groups: [A],
+      allGroups: false,
       maibotUrl: `ws://127.0.0.1:8000/maim/${'a'.repeat(32)}/ws`,
       maibotToken: 'secret-token-1',
       authDir,
