@@ -363,7 +363,7 @@ def test_maibot_patches_script_is_idempotent_on_target_tree(tmp_path: Path) -> N
     spec.loader.exec_module(mod)
 
     src_root = Path(os.environ.get("MAIBOT_ROOT", "/opt/MaiBot"))
-    targets = [mod.REPLY, mod.BOT, mod.PROCESSOR, mod.RUNTIME, mod.ENGINE]
+    targets = [mod.REPLY, mod.BOT, mod.PROCESSOR, mod.RUNTIME, mod.ENGINE, mod.COMPAT]
     for rel in targets:
         dst = tmp_path / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
