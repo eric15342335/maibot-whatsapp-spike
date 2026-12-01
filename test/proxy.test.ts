@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import tls from 'node:tls'
+import { fetchLatestWaWebVersion } from 'baileys'
 import { WebSocket, WebSocketServer } from 'ws'
 import { redact } from '../src/adapter.ts'
 import { ConfigError, LIVE_ACK, loadConfig, loadProxyConfig } from '../src/config.ts'
@@ -525,7 +526,7 @@ const runBun = (args: string[], env: NodeJS.ProcessEnv) =>
   })
 
 test(
-  'real Bun: fetch downloads and uploads go through WA_PROXY, NO_PROXY hosts go direct, SOCKS makes main exit 78',
+  'real Bun: fetch downloads, uploads and the version check go through WA_PROXY, NO_PROXY hosts go direct, SOCKS makes main exit 78',
   { skip: hasBun && process.platform !== 'win32' ? false : 'needs bun on a POSIX host' },
   async t => {
     const seen: string[] = []
@@ -555,18 +556,23 @@ const base = 'https://127.0.0.1:${target}'
 const settle = (p: Promise<unknown>) => p.then(() => 'ok', (e: any) => String(e?.code ?? e))
 console.log(await settle(fetch(base + '/media')))
 console.log(await settle(fetch(base + '/upload', { method: 'POST', body: new Blob(['x']).stream(), duplex: 'half' } as any)))
+// Baileys' version check, with its web.whatsapp.com URL pointed at the closed port so nothing can leave this host.
+const realFetch = globalThis.fetch
+globalThis.fetch = ((url: any, o: any) => realFetch(String(url).replace('https://web.whatsapp.com', base), o)) as any
+const { fetchLatestWaWebVersion } = await import(${JSON.stringify(join(REPO, 'node_modules/baileys/lib/index.js'))})
+console.log((await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(5000) })).isLatest)
 `,
     )
     const proxyUrl = `http://127.0.0.1:${(proxy.address() as net.AddressInfo).port}`
 
     const viaProxy = await runBun([script], { WA_PROXY: proxyUrl })
     assert.equal(viaProxy.code, 0, viaProxy.out)
-    assert.deepEqual(seen, [`CONNECT 127.0.0.1:${target} HTTP/1.1`, `CONNECT 127.0.0.1:${target} HTTP/1.1`])
+    assert.deepEqual(seen, Array(3).fill(`CONNECT 127.0.0.1:${target} HTTP/1.1`)) // media, upload, version check
 
     const bypass = await runBun([script], { WA_PROXY: proxyUrl, NO_PROXY: '127.0.0.1' })
     assert.equal(bypass.code, 0, bypass.out)
     assert.match(bypass.out, /ECONNREFUSED/, 'the direct request reaches the closed port')
-    assert.equal(seen.length, 2, 'NO_PROXY host did not go through the proxy')
+    assert.equal(seen.length, 3, 'NO_PROXY host did not go through the proxy')
 
     const socks = 'socks5://alice:topsecretpass@127.0.0.1:1080'
     for (const [args, env] of [
@@ -1187,6 +1193,140 @@ test('runLive and listGroups pass proxy agent, fetchAgent, and options.dispatche
   wsGroup.close()
   await once(wsGroup, 'close')
   assert.equal(proxy.requests.length, 2)
+  sock.ev.emit('connection.update', { connection: 'open' })
+  assert.equal(await done, 0)
+  assert.equal(blocked.length, 0)
+})
+
+test('WhatsApp Web version: fetched through WA_PROXY, used only when current, built-in otherwise', async t => {
+  const seen: string[] = []
+  const proxy = net.createServer(sock => {
+    sock.once('data', d => {
+      seen.push(d.toString('latin1').split('\r\n')[0]!)
+      sock.destroy()
+    })
+  })
+  await new Promise<void>(r => proxy.listen(0, '127.0.0.1', r))
+  t.after(() => proxy.close())
+  const dir = mkdtempSync(join(tmpdir(), 'wa-version-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const WA_PROXY = `http://127.0.0.1:${(proxy.address() as net.AddressInfo).port}`
+
+  let n = 0
+  const run = async (fetcher: any, env: Record<string, string> = {}) => {
+    const opts: Record<string, any>[] = []
+    const events: Record<string, unknown>[] = []
+    n++
+    const handle = await runLive(
+      loadConfig({ ...BASE, WA_AUTH_DIR: join(dir, `auth${n}`), WA_STATE_DIR: join(dir, `state${n}`), ...env }),
+      {
+        useMultiFileAuthState: async () => ({ state: {}, saveCreds: async () => {} }),
+        makeWASocket: o => {
+          opts.push(o)
+          return { ev: new EventEmitter(), user: { id: BOT }, end() {} } as any
+        },
+        maiClient: () => ({ connected: true, start() {}, stop: async () => {}, send: async () => {} }),
+        fetchLatestWaWebVersion: fetcher,
+      },
+      (event, f = {}) => events.push({ event, ...f }),
+    )
+    await handle.stop()
+    return { version: opts[0]!.version, logged: events.filter(e => e.event === 'whatsapp-version') }
+  }
+
+  // Baileys' own helper: sw.js goes to the proxy as a CONNECT; the proxy hangs up, so the built-in version is used.
+  const real = await run(fetchLatestWaWebVersion, { WA_PROXY })
+  assert.deepEqual(seen, ['CONNECT web.whatsapp.com:443 HTTP/1.1'])
+  assert.equal(real.version, undefined)
+  assert.deepEqual(real.logged, [{ event: 'whatsapp-version', source: 'built-in' }])
+
+  let passed: Record<string, any> = {}
+  const current = await run(
+    async (o: Record<string, any>) => {
+      passed = o
+      return { version: [2, 3000, 1056699981], isLatest: true }
+    },
+    { WA_PROXY },
+  )
+  assert.deepEqual(current.version, [2, 3000, 1056699981])
+  assert.deepEqual(current.logged, [{ event: 'whatsapp-version', source: 'web', version: '2.3000.1056699981' }])
+  assert.equal(typeof passed.dispatcher?.dispatch, 'function', 'the fetch gets the proxy dispatcher')
+  assert.equal(passed.redirect, 'error', 'a redirect cannot leave the proxy')
+  assert.ok(passed.signal instanceof AbortSignal, 'the fetch has a time limit')
+
+  // Not current, malformed, or failed: Baileys' built-in version.
+  for (const fetcher of [
+    async () => ({ version: [2, 3000, 1], isLatest: false }),
+    async () => ({ version: [2, 3000], isLatest: true }),
+    async () => ({ version: [2, 3000, 2 ** 32], isLatest: true }), // would wrap to 0 as a uint32
+    async () => {
+      throw new Error('offline')
+    },
+  ]) {
+    const r = await run(fetcher)
+    assert.equal(r.version, undefined)
+    assert.deepEqual(r.logged, [{ event: 'whatsapp-version', source: 'built-in' }])
+  }
+  // Without a fetcher (the other tests), nothing is fetched or logged.
+  assert.deepEqual((await run(undefined)).logged, [])
+
+  // After a 405 (outdated client) the version is fetched again before reconnecting; other closes reuse it.
+  const socks: EventEmitter[] = []
+  const versions: unknown[] = []
+  let lookups = 0
+  const reconnecting = await runLive(
+    loadConfig({ ...BASE, WA_AUTH_DIR: join(dir, 'auth-405'), WA_STATE_DIR: join(dir, 'state-405') }),
+    {
+      useMultiFileAuthState: async () => ({ state: {}, saveCreds: async () => {} }),
+      makeWASocket: o => {
+        versions.push(o.version)
+        const ev = new EventEmitter()
+        socks.push(ev)
+        return { ev, user: { id: BOT }, end() {} } as any
+      },
+      maiClient: () => ({ connected: true, start() {}, stop: async () => {}, send: async () => {} }),
+      sleep: async () => {},
+      fetchLatestWaWebVersion: async () => ({ version: [2, 3000, ++lookups], isLatest: true }),
+    },
+    () => {},
+  )
+  const close = (i: number, statusCode: number) =>
+    socks[i]!.emit('connection.update', { connection: 'close', lastDisconnect: { error: { output: { statusCode } } } })
+  close(0, 405)
+  await waitFor(() => socks.length === 2)
+  close(1, 428)
+  await waitFor(() => socks.length === 3)
+  await reconnecting.stop()
+  assert.deepEqual(versions, [
+    [2, 3000, 1],
+    [2, 3000, 2],
+    [2, 3000, 2],
+  ])
+
+  // listGroups uses the same version.
+  const groupOpts: Record<string, any>[] = []
+  const sock = {
+    ev: new EventEmitter(),
+    user: { id: BOT },
+    authState: { creds: { registered: true } },
+    groupFetchAllParticipating: async () => ({}),
+    end() {},
+  }
+  const done = listGroups(
+    { botJid: BOT, authDir: join(dir, 'auth-groups') },
+    {
+      useMultiFileAuthState: async () => ({ state: {}, saveCreds: async () => {} }),
+      makeWASocket: o => {
+        groupOpts.push(o)
+        return sock
+      },
+      fetchLatestWaWebVersion: async () => ({ version: [2, 3000, 7], isLatest: true }),
+    },
+    () => {},
+    () => {},
+  )
+  await waitFor(() => groupOpts.length === 1)
+  assert.deepEqual(groupOpts[0]!.version, [2, 3000, 7])
   sock.ev.emit('connection.update', { connection: 'open' })
   assert.equal(await done, 0)
   assert.equal(blocked.length, 0)

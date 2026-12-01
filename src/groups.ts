@@ -3,7 +3,7 @@
 import { jidNormalizedUser } from 'baileys'
 import { redact, type Log } from './adapter.ts'
 import type { ProxyConfig } from './config.ts'
-import { AUTH_FILES, baileysLogger, secureDir, type LiveDeps } from './live.ts'
+import { AUTH_FILES, baileysLogger, secureDir, waWebVersion, type LiveDeps } from './live.ts'
 import { createWaProxyTransport } from './proxy.ts'
 
 type GroupsSocket = {
@@ -15,7 +15,7 @@ type GroupsSocket = {
   end(err?: Error): void
 }
 
-type GroupsDeps = Pick<LiveDeps, 'useMultiFileAuthState' | 'onPairingCode'> & {
+type GroupsDeps = Pick<LiveDeps, 'useMultiFileAuthState' | 'onPairingCode' | 'fetchLatestWaWebVersion'> & {
   makeWASocket(opts: Record<string, unknown>): GroupsSocket
 }
 
@@ -42,6 +42,7 @@ export async function listGroups(
       secureDir(o.authDir, AUTH_FILES)
     }
     proxy = o.proxy ? createWaProxyTransport(o.proxy) : undefined
+    const waVersion = await waWebVersion(deps.fetchLatestWaWebVersion, proxy, log)
     let restarts = 0
     let finish!: (code: number) => void
     const done = new Promise<number>(r => {
@@ -55,6 +56,7 @@ export async function listGroups(
         markOnlineOnConnect: false,
         syncFullHistory: false,
         shouldSyncHistoryMessage: () => false,
+        ...waVersion,
         ...(proxy
           ? { agent: proxy.agent, fetchAgent: proxy.fetchAgent, options: { dispatcher: proxy.dispatcher } }
           : {}),

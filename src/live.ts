@@ -18,6 +18,7 @@ const FATAL = new Map([
   [500, 'bad-session'],
 ])
 const RESTART_REQUIRED = 515
+const OUTDATED_CLIENT = 405 // WhatsApp refuses the WhatsApp Web version the socket claims
 export const MAX_RECONNECTS = 8
 
 /** Errors that stop the runtime instead of triggering a reconnect. */
@@ -25,6 +26,7 @@ class Fatal extends Error {}
 const STOP_GRACE_MS = 10_000
 /** On a normal shutdown, how long queued replies get to go out before WhatsApp is closed. */
 const DRAIN_MS = 30_000
+const VERSION_TIMEOUT_MS = 10_000
 
 type LiveSocket = Omit<WaSocket, 'groupMetadata'> & {
   user?: { id: string; lid?: string }
@@ -60,6 +62,38 @@ export type LiveDeps = {
   /** Test hook: how long to wait for in-flight work after the drain. */
   closeGraceMs?: number
   onPairingCode?: (code: string) => void
+  /** Baileys' fetchLatestWaWebVersion. Without it the socket uses Baileys' built-in WhatsApp Web version. */
+  fetchLatestWaWebVersion?: (options: Record<string, unknown>) => Promise<{ version: unknown; isLatest: boolean }>
+}
+
+/**
+ * WhatsApp closes the connection with 405 when the client claims an outdated WhatsApp Web version, and the version
+ * built into Baileys goes stale between releases. Ask web.whatsapp.com for the current one, through the WhatsApp proxy
+ * (on Bun, fetch takes the proxy from HTTPS_PROXY instead of the dispatcher). Returns {} to keep the built-in version.
+ */
+export async function waWebVersion(
+  fetchVersion: LiveDeps['fetchLatestWaWebVersion'],
+  proxy: ReturnType<typeof createWaProxyTransport>,
+  log: Log,
+): Promise<{ version?: number[] }> {
+  if (!fetchVersion) return {}
+  const r = await fetchVersion({
+    ...(proxy ? { dispatcher: proxy.dispatcher } : {}),
+    redirect: 'error', // a redirect to an http:// URL could leave the proxy
+    signal: AbortSignal.timeout(VERSION_TIMEOUT_MS),
+  }).catch(() => undefined)
+  const v = r?.version
+  if (
+    r?.isLatest === true &&
+    Array.isArray(v) &&
+    v.length === 3 &&
+    v.every(n => Number.isInteger(n) && n >= 0 && n <= 0xffffffff)
+  ) {
+    log('whatsapp-version', { source: 'web', version: v.join('.') })
+    return { version: v }
+  }
+  log('whatsapp-version', { source: 'built-in' })
+  return {}
 }
 
 function destroyQuietly(stream: MediaStream | undefined): void {
@@ -213,6 +247,7 @@ export async function runLive(
 
     const { state, saveCreds } = await deps.useMultiFileAuthState(cfg.authDir)
     const sleep = deps.sleep ?? ((ms: number) => new Promise<void>(r => setTimeout(r, ms)))
+    let waVersion = await waWebVersion(deps.fetchLatestWaWebVersion, proxy, log)
     let attempts = 0
     let credsSaving: Promise<void> = Promise.resolve()
     const saveSecure = async (): Promise<void> => {
@@ -267,6 +302,7 @@ export async function runLive(
         logger: baileysLogger(log),
         markOnlineOnConnect: false,
         syncFullHistory: false,
+        ...waVersion,
         ...(proxy
           ? { agent: proxy.agent, fetchAgent: proxy.fetchAgent, options: { dispatcher: proxy.dispatcher } }
           : {}),
@@ -333,6 +369,8 @@ export async function runLive(
             const delay = code === RESTART_REQUIRED ? 0 : Math.min(60000, 1000 * 2 ** (attempts - 1))
             log('whatsapp-reconnect', { attempt: attempts, delay, code: Number(code) || 0 })
             await sleep(delay)
+            // The version may have been stale from the start (lookup failed) or retired while running: ask again.
+            if (code === OUTDATED_CLIENT) waVersion = await waWebVersion(deps.fetchLatestWaWebVersion, proxy, log)
             try {
               connect()
             } catch (e) {
