@@ -12,6 +12,10 @@ services:
       - TZ=${TZ:-UTC}
       - MAIBOT_LEGACY_0X_UPGRADE_CONFIRMED=1
       - HTTP_HOST=0.0.0.0
+      - HTTP_PROXY=${MAIBOT_HTTP_PROXY:-}
+      - HTTPS_PROXY=${MAIBOT_HTTPS_PROXY:-}
+      - ALL_PROXY=${MAIBOT_ALL_PROXY:-}
+      - NO_PROXY=${MAIBOT_NO_PROXY:-127.0.0.1,localhost,host.docker.internal}
     ports:
       - "0.0.0.0:18001:8001" # WebUI and maim gateway
     volumes:
