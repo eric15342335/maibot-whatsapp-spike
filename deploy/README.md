@@ -74,6 +74,23 @@ If containers cannot reach WhatsApp directly:
 2. For `deploy/wa.sh build`, export `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` or `NO_PROXY` in the shell before running the command. The script forwards set proxy variable names to `docker build` and `docker compose build` without placing credentials on the command line. On a cold build (when `maibot-core:03347c9` does not exist yet), host-side `git clone` also uses the shell proxy variables, so use a proxy address reachable from both the host and build containers (for example the Docker bridge host IP) or `host.docker.internal:<port>` when rebuilding local images only.
 3. Run `deploy/wa.sh restart` (or `deploy/wa.sh groups` when pairing) so the adapter picks up the proxy setting. MaiBot loopback traffic stays direct.
 
+## Embeddings
+
+MaiBot can use the EmbeddingGemma 2 service from `/root/ai-stack` (`embed`) for text and images. Set it in the MaiBot WebUI, not with `configure`: `configure` rewrites the whole model catalog.
+
+| Setting | Value |
+| --- | --- |
+| Provider base URL | `http://172.17.0.1:8090/v1` (use the IP: images only go over HTTPS or to private IPs, patch 3) |
+| Model | `embeddinggemma-2`, 768 dimensions |
+| `image_embedding` model `extra_params.image_embedding_input` | `[{"content": [{"type": "image_url", "image_url": {"url": "{data_uri}"}}]}]` |
+| `a_memorix.embedding.dimension` | `768` |
+
+After switching models, memory vectors have to be rebuilt, and the sticker index refills itself in the background (4 stickers every `emoji.check_interval` minutes).
+
+## A stopped bot is not a crash
+
+A bot stopped from the WebUI stays stopped (registry `desired_state=stopped`), and the adapter logs `maibot-error 403` every 30 s. Start the bot again from the WebUI.
+
 ## Where data lives
 
 | Item | Location |
