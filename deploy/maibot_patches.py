@@ -34,6 +34,16 @@ BOT = "src/chat/message_receive/bot.py"
 PROCESSOR = "src/chat/heart_flow/heartflow_message_processor.py"
 RUNTIME = "src/maisaka/runtime.py"
 ENGINE = "src/maisaka/reasoning_engine.py"
+COMPAT = "src/llm_models/openai_compat.py"
+EMBED_MARKER = "WA adapter patch: private-network image embeddings"
+
+TRANSPORT_OLD = """        if address is not None and address.is_loopback:
+            return
+"""
+TRANSPORT_NEW = """        # WA adapter patch: private-network image embeddings
+        if address is not None and address.is_private:
+            return
+"""
 
 REPLY_START_OLD = """    invocation_arguments = deepcopy(arguments)
 """
@@ -378,6 +388,7 @@ def patch(root: Path) -> None:
             (ENGINE_AFTER_PLANNER_OLD, ENGINE_AFTER_PLANNER_NEW, "engine_after_planner"),
         ],
     )
+    _apply_blocks(root / COMPAT, COMPAT, EMBED_MARKER, [(TRANSPORT_OLD, TRANSPORT_NEW, "image_transport")])
 
 
 if __name__ == "__main__":

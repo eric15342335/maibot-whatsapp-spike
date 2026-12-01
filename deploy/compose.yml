@@ -34,6 +34,10 @@ services:
       options:
         max-size: "10m"
         max-file: "5"
+    # Memory cap (peak seen 1.61 GiB) plus 512 MiB swap. Low oom_score_adj: killed after the ai-stack services.
+    mem_limit: 1792m
+    memswap_limit: 2304m
+    oom_score_adj: 100
     restart: unless-stopped
 
   adapter:
@@ -56,6 +60,10 @@ services:
         max-size: "10m"
         max-file: "5"
     # No automatic restart during the pilot: a logged-out or banned session should stay down until you look.
+    # Not measured yet (the adapter was down); generous until it is. Recreate together with maibot.
+    mem_limit: 512m
+    memswap_limit: 512m
+    oom_score_adj: 100
     restart: "no"
 
 volumes:
