@@ -17,7 +17,7 @@
     "start:live": "node src/main.ts --live"
   },
   "dependencies": {
-    "baileys": "7.0.0-rc14",
+    "baileys": "7.0.0",
     "ws": "8.22.1"
   },
   "devDependencies": {
