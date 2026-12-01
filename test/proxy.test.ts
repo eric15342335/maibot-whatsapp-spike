@@ -1,14 +1,15 @@
 // Offline proxy tests: config validation, credential redaction, NO_PROXY matching, and real loopback tunneling.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync, spawnSync } from 'node:child_process'
 import { EventEmitter, once } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import tls from 'node:tls'
 import { WebSocket, WebSocketServer } from 'ws'
 import { redact } from '../src/adapter.ts'
@@ -17,7 +18,7 @@ import { listGroups } from '../src/groups.ts'
 import { baileysLogger, runLive } from '../src/live.ts'
 import { MaiClient } from '../src/maibot.ts'
 import { main } from '../src/main.ts'
-import { createWaProxyTransport, shouldBypassProxy } from '../src/proxy.ts'
+import { createWaProxyTransport, shouldBypassProxy, useProxyForBunFetch } from '../src/proxy.ts'
 import { blocked } from './guard.ts'
 import { A, BOT, HUMAN, waitFor } from './helpers.ts'
 
@@ -438,6 +439,150 @@ test('main --list-groups rejects invalid proxy config with exit code 78 without 
   assert.ok(!out.includes('alice'))
   assert.ok(!out.includes('topsecretpass'))
 })
+
+test('on Bun, fetch gets the proxy through HTTPS_PROXY, HTTP_PROXY and NO_PROXY; SOCKS is refused; Node is untouched', () => {
+  const proxyUrl = 'http://alice:topsecretpass@127.0.0.1:12345'
+  const cfg = loadProxyConfig({
+    WA_PROXY: proxyUrl,
+    NO_PROXY: 'media.local,.corp.example,10.0.0.0/8,a.test b.test',
+  })
+
+  // Node: the agents and the fetch dispatcher already carry the proxy, so the environment stays as it was.
+  const nodeEnv: NodeJS.ProcessEnv = { WA_PROXY: proxyUrl }
+  useProxyForBunFetch(cfg, nodeEnv, false)
+  assert.deepEqual(nodeEnv, { WA_PROXY: proxyUrl })
+
+  // Bun: set the variables Bun's fetch reads, replacing any other proxy values so Bun cannot pick a different proxy
+  // than the agents. Loopback is not added: a media URL from a message must not reach local services directly.
+  // Entries with spaces or a CIDR range match nothing in shouldBypassProxy, but Bun would honor them, so they go.
+  const bunEnv: NodeJS.ProcessEnv = {
+    WA_PROXY: proxyUrl,
+    HTTPS_PROXY: 'http://127.0.0.1:5',
+    HTTP_PROXY: 'http://127.0.0.1:6',
+    https_proxy: 'http://127.0.0.1:1',
+    http_proxy: 'http://127.0.0.1:2',
+    ALL_PROXY: 'http://127.0.0.1:3',
+    all_proxy: 'http://127.0.0.1:4',
+    no_proxy: 'stale.example',
+  }
+  useProxyForBunFetch(cfg, bunEnv, true)
+  assert.deepEqual(bunEnv, {
+    WA_PROXY: proxyUrl,
+    HTTPS_PROXY: proxyUrl + '/',
+    HTTP_PROXY: proxyUrl + '/',
+    NO_PROXY: 'media.local,.corp.example',
+  })
+
+  // An https-only proxy leaves plain http requests without a proxy, as the adapter's own transport does.
+  const httpsOnly: NodeJS.ProcessEnv = { HTTPS_PROXY: 'http://127.0.0.1:12345', HTTP_PROXY: '', NO_PROXY: '' }
+  useProxyForBunFetch(loadProxyConfig(httpsOnly), httpsOnly, true)
+  assert.deepEqual(httpsOnly, { HTTPS_PROXY: 'http://127.0.0.1:12345/' })
+
+  // URLs are exported in normalized form: case-insensitive schemes, and the scheme-relative form new URL accepts.
+  for (const [raw, href] of [
+    ['HTTP://127.0.0.1:12345', 'http://127.0.0.1:12345/'],
+    ['http:proxy.example:8080', 'http://proxy.example:8080/'],
+  ]) {
+    const env: NodeJS.ProcessEnv = { WA_PROXY: raw }
+    useProxyForBunFetch(loadProxyConfig(env), env, true)
+    assert.equal(env.HTTPS_PROXY, href)
+  }
+
+  // No proxy configured: nothing to hand over.
+  const direct: NodeJS.ProcessEnv = {}
+  useProxyForBunFetch(loadProxyConfig(direct), direct, true)
+  assert.deepEqual(direct, {})
+
+  // SOCKS: Bun's fetch cannot use it, so refuse instead of letting media requests go direct. No secret in the message.
+  for (const url of ['socks5://alice:topsecretpass@127.0.0.1:1080', 'socks5h://127.0.0.1:1080']) {
+    const env: NodeJS.ProcessEnv = { WA_PROXY: url }
+    assert.throws(
+      () => useProxyForBunFetch(loadProxyConfig(env), env, true),
+      (e: unknown) => {
+        assert.ok(e instanceof ConfigError)
+        assert.match(e.message, /SOCKS/)
+        for (const secret of ['alice', 'topsecretpass', '127.0.0.1', '1080'])
+          assert.ok(!e.message.includes(secret), `leaked ${secret} in ${e.message}`)
+        return true
+      },
+    )
+    assert.deepEqual(env, { WA_PROXY: url }, 'nothing is changed before refusing')
+  }
+})
+
+// Real Bun in a child process: Bun's own fetch and the default runtime detection. test/guard.ts does not cover the
+// child, so it only gets loopback addresses: even if the SOCKS refusal broke, its WhatsApp socket could only reach
+// the dead loopback SOCKS port, and no fetch runs before a WhatsApp login.
+const REPO = fileURLToPath(new URL('..', import.meta.url))
+const hasBun = spawnSync('bun', ['--version']).status === 0
+const runBun = (args: string[], env: NodeJS.ProcessEnv) =>
+  new Promise<{ code: number | null; out: string }>(resolve => {
+    const childEnv = { PATH: process.env.PATH, HOME: process.env.HOME, ...env }
+    execFile('bun', args, { cwd: REPO, env: childEnv, timeout: 30_000 }, (err, stdout, stderr) => {
+      const code = err ? (typeof err.code === 'number' ? err.code : null) : 0
+      resolve({ code, out: stdout + stderr })
+    })
+  })
+
+test(
+  'real Bun: fetch downloads and uploads go through WA_PROXY, NO_PROXY hosts go direct, SOCKS makes main exit 78',
+  { skip: hasBun && process.platform !== 'win32' ? false : 'needs bun on a POSIX host' },
+  async t => {
+    const seen: string[] = []
+    const proxy = net.createServer(sock => {
+      sock.once('data', d => {
+        seen.push(d.toString('latin1').split('\r\n')[0]!)
+        sock.destroy()
+      })
+    })
+    await new Promise<void>(r => proxy.listen(0, '127.0.0.1', r))
+    t.after(() => proxy.close())
+    // A closed loopback port: a direct request is refused, a proxied one shows up as CONNECT at the proxy.
+    const closed = net.createServer()
+    await new Promise<void>(r => closed.listen(0, '127.0.0.1', r))
+    const target = (closed.address() as net.AddressInfo).port
+    await new Promise<void>(r => closed.close(() => r()))
+
+    const dir = mkdtempSync(join(tmpdir(), 'wa-bun-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const script = join(dir, 'fetch.ts')
+    writeFileSync(
+      script,
+      `import { loadProxyConfig } from ${JSON.stringify(join(REPO, 'src/config.ts'))}
+import { useProxyForBunFetch } from ${JSON.stringify(join(REPO, 'src/proxy.ts'))}
+useProxyForBunFetch(loadProxyConfig(process.env), process.env)
+const base = 'https://127.0.0.1:${target}'
+const settle = (p: Promise<unknown>) => p.then(() => 'ok', (e: any) => String(e?.code ?? e))
+console.log(await settle(fetch(base + '/media')))
+console.log(await settle(fetch(base + '/upload', { method: 'POST', body: new Blob(['x']).stream(), duplex: 'half' } as any)))
+`,
+    )
+    const proxyUrl = `http://127.0.0.1:${(proxy.address() as net.AddressInfo).port}`
+
+    const viaProxy = await runBun([script], { WA_PROXY: proxyUrl })
+    assert.equal(viaProxy.code, 0, viaProxy.out)
+    assert.deepEqual(seen, [`CONNECT 127.0.0.1:${target} HTTP/1.1`, `CONNECT 127.0.0.1:${target} HTTP/1.1`])
+
+    const bypass = await runBun([script], { WA_PROXY: proxyUrl, NO_PROXY: '127.0.0.1' })
+    assert.equal(bypass.code, 0, bypass.out)
+    assert.match(bypass.out, /ECONNREFUSED/, 'the direct request reaches the closed port')
+    assert.equal(seen.length, 2, 'NO_PROXY host did not go through the proxy')
+
+    const socks = 'socks5://alice:topsecretpass@127.0.0.1:1080'
+    for (const [args, env] of [
+      [['src/main.ts', '--live'], { ...BASE, WA_LIVE_ACK: LIVE_ACK, WA_PROXY: socks }],
+      [
+        ['src/main.ts', '--list-groups'],
+        { WA_BOT_JID: BOT, WA_AUTH_DIR: '/srv/wa/auth', WA_LIVE_ACK: LIVE_ACK, WA_PROXY: socks },
+      ],
+    ] as const) {
+      const r = await runBun([...args], env)
+      assert.equal(r.code, 78, `${args.join(' ')}: ${r.out}`)
+      assert.match(r.out, /config-invalid.*SOCKS/)
+      assert.ok(!r.out.includes('alice') && !r.out.includes('topsecretpass'), r.out)
+    }
+  },
+)
 
 // 2. Redaction and NO_PROXY matching
 

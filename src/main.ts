@@ -3,6 +3,7 @@ import { isAbsolute, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ConfigError, LIVE_ACK, loadConfig, loadProxyConfig, PN_JID } from './config.ts'
 import { redact, type Log } from './adapter.ts'
+import { useProxyForBunFetch } from './proxy.ts'
 
 /** JSON lines on stderr. Callers pass event names, counts, group JIDs and reasons. Message text and tokens stay out. */
 export const log: Log = (event, fields = {}) => {
@@ -35,6 +36,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv): Promise<numb
     let proxy
     try {
       proxy = loadProxyConfig(env)
+      useProxyForBunFetch(proxy, process.env)
     } catch (e) {
       if (e instanceof ConfigError) {
         log('config-invalid', { reason: e.message })
@@ -58,6 +60,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv): Promise<numb
   let cfg
   try {
     cfg = loadConfig(env)
+    useProxyForBunFetch(cfg.proxy, process.env)
   } catch (e) {
     if (e instanceof ConfigError) {
       log('config-invalid', { reason: e.message })

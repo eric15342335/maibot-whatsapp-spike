@@ -5,7 +5,7 @@ import https from 'node:https'
 import net from 'node:net'
 import type { Duplex } from 'node:stream'
 import tls from 'node:tls'
-import type { ProxyConfig } from './config.ts'
+import { ConfigError, type ProxyConfig } from './config.ts'
 
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 20_000
 const MAX_CONNECT_HEADER_BYTES = 16 * 1024
@@ -939,4 +939,34 @@ export function createWaProxyTransport(
       socksHttpAgent?.destroy()
     },
   }
+}
+
+/**
+ * Bun's fetch ignores the undici dispatcher above, and on Bun Baileys also uploads media with fetch, so media,
+ * history and app-state requests would skip the proxy. Bun's fetch reads HTTPS_PROXY, HTTP_PROXY and NO_PROXY
+ * instead, so on Bun the adapter's proxy settings are copied there. Bun's fetch has no SOCKS support, so a SOCKS
+ * proxy is refused rather than letting those requests go direct. Does nothing on Node or without a proxy.
+ * Bun also splits NO_PROXY entries on spaces and matches CIDR ranges; shouldBypassProxy treats such entries as
+ * matching nothing, so they are left out and Bun bypasses exactly the hosts Node does.
+ */
+export function useProxyForBunFetch(
+  cfg: ProxyConfig,
+  env: NodeJS.ProcessEnv,
+  isBun = process.versions.bun !== undefined,
+): void {
+  if (!isBun || (!cfg.httpsProxy && !cfg.httpProxy)) return
+  for (const url of [cfg.httpsProxy, cfg.httpProxy])
+    if (url && !['http:', 'https:'].includes(new URL(url).protocol))
+      throw new ConfigError(
+        "on Bun the WhatsApp proxy must be http:// or https://: Bun's fetch cannot use SOCKS, so media would bypass it",
+      )
+  for (const name of ['https_proxy', 'http_proxy', 'ALL_PROXY', 'all_proxy', 'no_proxy']) delete env[name]
+  // href is the normalized form, so Bun reads the same proxy the agents use (for example `http:host:8080`).
+  if (cfg.httpsProxy) env.HTTPS_PROXY = new URL(cfg.httpsProxy).href
+  else delete env.HTTPS_PROXY
+  if (cfg.httpProxy) env.HTTP_PROXY = new URL(cfg.httpProxy).href
+  else delete env.HTTP_PROXY
+  const noProxy = cfg.noProxy.filter(entry => !/[\s/]/.test(entry))
+  if (noProxy.length) env.NO_PROXY = noProxy.join(',')
+  else delete env.NO_PROXY
 }
