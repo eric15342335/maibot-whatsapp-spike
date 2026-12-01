@@ -4,6 +4,8 @@ Question: does running the adapter on Bun instead of Node cut its memory use wit
 
 Short answer: Bun uses about 50 MB less memory when idle (77 vs 127 MB RSS) and about 12% less CPU under load. Everything the tests and the benchmark exercise works the same, except one thing: with `WA_PROXY` set, Bun sends Baileys' HTTP traffic (media downloads and uploads, history sync, app-state patches) directly instead of through the proxy. The WhatsApp WebSocket itself still goes through the proxy.
 
+Update, same day: that proxy gap is fixed (see "Proxy fix for Bun" below). With an http or https proxy, every WhatsApp request now goes through the proxy on Bun too. A SOCKS proxy makes the adapter refuse to start on Bun.
+
 ## What was tested
 
 Code: commit `763be1e`, adapter code from `27d4bc0`. It is byte-identical to the server (per-file sha256 lists match; fingerprint `136def670b4900d4` once Git Bash's `*` binary marker is removed).
@@ -26,6 +28,16 @@ The 6 Bun test failures:
 
 - 5 in `test/proxy.test.ts`: Bun's `fetch` ignores the undici `dispatcher` option, so requests skip the proxy (and the test CA passed through the dispatcher). Baileys uses that path for media downloads, history sync and app-state patches (`node_modules/baileys/lib/Utils/messages-media.js:297-301`). Baileys also switches uploads to `fetch` when it is not on Node (`messages-media.js:530-641`) and passes the agent only if it is an undici dispatcher, so uploads skip the proxy too. The adapter's `fetchAgent` is an `https.Agent`.
 - 1 in `test/lifecycle.test.ts`: the offline guard (`test/guard.ts`) patches `net.Socket`, but Bun's `ws` without an agent opens its own socket, so the guard does not see it. Under Bun, tests are only offline when the container has no network (`--network none`).
+
+### Proxy fix for Bun
+
+Bun's `fetch` reads `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` at each request, supports only http and https proxies (`socks5://` fails with `UnsupportedProxyProtocol`), and leaves `node:http`/`https` requests that pass their own agent alone. So `useProxyForBunFetch` in `src/proxy.ts`, called from `src/main.ts` in both modes, does this on Bun when a proxy is set:
+
+- copies the adapter's proxy URLs, normalized, into `HTTPS_PROXY` and `HTTP_PROXY`, and removes the other proxy variables;
+- passes `NO_PROXY` on without entries that contain spaces or a CIDR range. Bun honors those (measured), but the adapter's `shouldBypassProxy` treats them as matching nothing. Exact hosts, `.domain`, `*.domain`, `host:port`, `*` and IP addresses matched the same in both. Loopback is not added: a media URL taken from a message must not reach local services directly. MaiBot's own connection uses a direct agent and needs no entry;
+- refuses a SOCKS proxy with a config error (exit 78).
+
+On Node it does nothing. After the fix, `bench/probe-proxy.ts` on Bun shows the WebSocket, `https.request`, `fetch` with a dispatcher and a plain `fetch` upload all going through the proxy. A smoke run of both runtimes with a dead `WA_PROXY` gives the same result: MaiBot connects, text flows, and the 6 image downloads fail at the proxy. Tests: 187 of 187 on Node, including two that start a real `bun` child process. Under `bun test`, 181 of 187 pass; the 6 failures above remain because they test the dispatcher and the guard, which are Node-only.
 
 ### Memory and CPU
 

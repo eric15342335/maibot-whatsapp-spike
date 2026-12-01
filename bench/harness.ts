@@ -20,6 +20,7 @@ import { WebSocket } from 'ws'
 import { loadConfig } from '../src/config.ts'
 import { runLive } from '../src/live.ts'
 import { log } from '../src/main.ts'
+import { useProxyForBunFetch } from '../src/proxy.ts'
 import {
   BOT,
   BOT_LID,
@@ -158,6 +159,7 @@ function fakeSocket(opts: { auth: { creds: any; keys: any } }) {
 }
 
 const cfg = loadConfig(process.env)
+useProxyForBunFetch(cfg.proxy, process.env) // as main.ts does
 const handle = await runLive(
   cfg,
   {
