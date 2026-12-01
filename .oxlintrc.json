@@ -10,6 +10,6 @@
     "import/no-unassigned-import": "off"
   },
   "overrides": [
-    { "files": ["test/**"], "rules": { "no-console": "off", "promise/param-names": "off", "no-await-in-loop": "off" } }
+    { "files": ["test/**", "bench/**"], "rules": { "no-console": "off", "promise/param-names": "off", "no-await-in-loop": "off" } }
   ]
 }
