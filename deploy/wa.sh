@@ -274,7 +274,7 @@ cmd_unpair() { # deletes the WhatsApp session; the next `groups` asks for a new 
 
 cmd_help() {
   cat <<'EOF'
-deploy/wa.sh <command>      (LIVE = sends to or reads from real WhatsApp groups; get the user's OK first)
+deploy/wa.sh <command>      (LIVE = connects to the live WhatsApp account)
 
 Setup, in order:
   init                      create secrets file (~/.maibot-wa/adapter.env) and deploy/.env

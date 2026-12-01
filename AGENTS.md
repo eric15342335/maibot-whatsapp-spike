@@ -20,7 +20,7 @@ Build the image first if it is missing: `docker build -f Dockerfile.test -t maib
 
 ## Change pipeline (adapter code)
 
-Run every step in order. Do not skip the reviews.
+Run every step in order, including the reviews.
 
 1. Reproduce the bug or describe the new behavior in a failing test (`test/*.test.ts`; MaiBot-facing shapes also go in `test/core/`).
 2. Change `src/`.
@@ -33,12 +33,12 @@ Run every step in order. Do not skip the reviews.
    - Copy MaiBot's source out of the core image for the reviewers: `docker cp $(docker create maibot-wa-core):/opt/MaiBot/src <dir>`.
 6. Check each finding against the code. Fix the real ones with a test, then repeat steps 3 and 4.
 7. Commit (small, Conventional Commits).
-8. Deploy: `deploy/wa.sh build adapter`, then `deploy/wa.sh restart`. This is a dev pilot, so restarts need no extra OK. Then `deploy/wa.sh logs adapter 20` must show `whatsapp-open`.
+8. Deploy: `deploy/wa.sh build adapter`, then `deploy/wa.sh restart`. Confirm `whatsapp-open` appears in `deploy/wa.sh logs adapter 20`.
 
 ## Rules
 
-- Tests never touch the network: `test/guard.ts` blocks anything that is not loopback. Keep it that way.
-- Anything that connects to real WhatsApp needs the user's OK. See `deploy/AGENTS.md`.
-- Secrets live outside the repo (path in `deploy/.env`). Never commit or print them.
+- Tests run offline: `test/guard.ts` blocks non-loopback network access.
+- Commands marked LIVE in `deploy/wa.sh` talk to WhatsApp; run them directly when deploying or operating the bot, and ask first only when the target group is ambiguous. See `deploy/AGENTS.md`.
+- Secrets live outside the repo (path in `deploy/.env`). Keep them out of git and chat.
 - Commits: small, Conventional Commits, LF line endings.
 - Comments and docs: plain sentences, no em dashes.

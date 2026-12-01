@@ -6,7 +6,7 @@ MaiBot and the adapter run as two containers. The LLM server stays on the host. 
 deploy/wa.sh help
 ```
 
-Commands marked LIVE reach real WhatsApp groups.
+Commands marked LIVE connect to the live WhatsApp account.
 
 ## Check on the bot
 
@@ -84,4 +84,4 @@ If containers cannot reach WhatsApp directly:
 | MaiBot config, data, logs | Docker volumes `maibot-wa_maibot-*` |
 | MaiBot WebUI | http://127.0.0.1:18001 (`deploy/wa.sh webui` shows the password) |
 
-The adapter does not restart by itself. If it stops, run `deploy/wa.sh errors` first.
+The adapter uses `restart: "no"` and stops on fatal errors. If it stops, run `deploy/wa.sh errors` first.

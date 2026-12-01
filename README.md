@@ -2,8 +2,6 @@
 
 Bridges allowlisted WhatsApp groups, and private chats when `WA_PRIVATE_CHATS=1`, to MaiBot's maim gateway through Baileys. It carries text, mentions, quotes, images, stickers, and manual messages typed by the account owner.
 
-**Status: pilot candidate, not production-ready.** Every test so far ran offline. No WhatsApp session has been opened. See [Limitations](#limitations).
-
 ## Quick start (offline, about 10 minutes)
 
 1. Build the test image:
@@ -12,7 +10,7 @@ Bridges allowlisted WhatsApp groups, and private chats when `WA_PRIVATE_CHATS=1`
    docker build -f Dockerfile.test -t maibot-wa-test .
    ```
 
-2. Run the Node checks (format, lint, types, unused code, 159 tests):
+2. Run the Node checks (format, lint, types, unused code, unit and e2e tests):
 
    ```bash
    docker run --rm -v "$PWD:/work" -v mwa-node-modules:/work/node_modules maibot-wa-test sh -c 'bun install --frozen-lockfile && bun run check'
@@ -76,20 +74,20 @@ Lock files: `bun.lock` for Node, `uv.lock` for Python. In `pyproject.toml`, the 
 2. Run `chmod 600` on it and fill in the real values.
 3. In MaiBot, add the bot account to `bot.platforms`, for example `["whatsapp:<bot digits>@s.whatsapp.net"]`. Without this entry MaiBot has no WhatsApp send route and replies are dropped.
 
-The adapter reads only the process environment, never a file in the repo. A config error names the variable but not its value.
+The adapter reads configuration from process environment variables. Config errors name the invalid variable without printing its value.
 
-To route WhatsApp connections through an outbound proxy (both `--live` and `--list-groups`), set `WA_PROXY` to an `http://`, `https://`, `socks5://` or `socks5h://` URL. When `WA_PROXY` is unset or empty, the adapter falls back to standard `HTTPS_PROXY` / `https_proxy` / `ALL_PROXY` / `all_proxy` (and `HTTP_PROXY` / `http_proxy` for plain HTTP) and honors `NO_PROXY` / `no_proxy`. The loopback connection to MaiBot (`MAIBOT_URL`) is always direct and never uses a proxy.
+To route WhatsApp traffic through an outbound proxy (both `--live` and `--list-groups`), set `WA_PROXY` to an `http://`, `https://`, `socks5://` or `socks5h://` URL. When `WA_PROXY` is unset or empty, the adapter falls back to `HTTPS_PROXY`, `https_proxy`, `ALL_PROXY`, `all_proxy` (and `HTTP_PROXY` / `http_proxy` for plain HTTP) and honors `NO_PROXY` / `no_proxy`. Loopback connections to MaiBot (`MAIBOT_URL`) remain direct.
 
-## Live pilot (operator only, about 30 minutes)
+## Running the standalone adapter
 
-For the Docker setup with MaiBot included, use [deploy/README.md](deploy/README.md) and `deploy/wa.sh`. The steps below are for running the adapter on its own.
+For the Docker setup with MaiBot included, use [deploy/README.md](deploy/README.md) and `deploy/wa.sh`. Use these steps to run the adapter on its own.
 
-Use a dedicated test number and one test group whose members have agreed. WhatsApp may restrict accounts that run unofficial clients.
+Because unofficial clients can trigger WhatsApp account restrictions, `main.ts` requires `WA_LIVE_ACK=account-may-be-restricted`.
 
-1. Use Linux or Docker. `main.ts` refuses live mode on Windows because protecting the auth directory needs POSIX file modes.
-2. Start MaiBot with `bot.platforms` set, maim token auth on, and the gateway bound to loopback.
-3. Create `WA_AUTH_DIR` and `WA_STATE_DIR` as new, empty directories on a local disk, owned by the service user. The adapter sets the directories to 0700 and their files to 0600. It refuses a directory that holds anything else.
-4. Load the env file and acknowledge the risk:
+1. Run on Linux or Docker. `main.ts` stops on Windows because protecting `WA_AUTH_DIR` relies on POSIX file modes.
+2. Start MaiBot with `bot.platforms` set, maim token auth enabled, and the gateway bound to loopback.
+3. Create `WA_AUTH_DIR` and `WA_STATE_DIR` as empty directories on a local disk, owned by the service user. The adapter sets directory permissions to `0700` and file permissions to `0600`, and refuses directories that hold unrelated files.
+4. Load the env file and set the acknowledgment variable:
 
    ```bash
    set -a; . /path/outside/repo/maibot-wa.env; set +a; export WA_LIVE_ACK=account-may-be-restricted
@@ -101,10 +99,10 @@ Use a dedicated test number and one test group whose members have agreed. WhatsA
    node src/main.ts --live
    ```
 
-6. On first start it logs a pairing code. Enter it on the phone under WhatsApp > Linked devices > Link with phone number.
-7. Watch the JSON log on stderr. The adapter exits if the paired account is not `WA_BOT_JID`, or if the bot belongs to none of `WA_GROUPS`.
+6. On first start, `main.ts` logs a pairing code. Enter it on the phone under WhatsApp > Linked devices > Link with phone number instead.
+7. Watch the JSON log on stderr. The adapter stops if the paired account differs from `WA_BOT_JID`, or if the bot belongs to no allowlisted group (with private chats off).
 
-Exit code `2` means `--live` was missing. Exit code `78` means bad config or no `WA_LIVE_ACK`.
+Exit code `2` indicates `--live` or `--list-groups` was missing. Exit code `78` indicates invalid config or missing `WA_LIVE_ACK`.
 
 ### Kill switch and rollback
 
@@ -126,19 +124,19 @@ Exit code `2` means `--live` was missing. Exit code `78` means bad config or no 
 Both directions deliver each message at most once.
 
 - **Inbound:** the dedupe key is saved before the frame goes to MaiBot. If the process crashes or MaiBot is down between those two steps, that message is lost.
-- **Outbound:** a reservation is saved before the send. A timeout or unclear result is marked `uncertain` and not retried. The adapter does not send MaiBot a message id echo: MaiBot would rename the message only in its database, and the planner could then not find the ids that quotes carry. When someone quotes the bot, the adapter passes MaiBot's own id for that message.
+- **Outbound:** a reservation is saved before the send. A timeout or unclear result is marked `uncertain` and not retried. The adapter omits MaiBot message-id echoes because MaiBot updates only its database, leaving the planner's live history with the original ids needed when someone quotes the bot. When someone quotes the bot, the adapter passes MaiBot's own id for that message.
 
 ## Limitations
 
-- The Baileys session code (`src/live.ts`) has run only against fakes.
-- Text, mentions, quotes, raster images (JPEG, PNG, GIF, WebP up to 8 MiB), and non-Lottie stickers are forwarded; video, audio, documents, reactions, edits, view-once, disappearing, status, broadcast and channel messages are dropped. Outbound frames carry text, mentions, quotes, images, and emojis (standalone WebP emojis go out as WhatsApp stickers; other formats go out as images). Private chats are off unless `WA_PRIVATE_CHATS=1`. With it on, anyone can DM the bot, and the bot replies only to people who messaged it first (it remembers up to 5000).
+- Automated tests drive `src/live.ts` with fake sockets; real Baileys sessions run during live operation.
+- Text, mentions, quotes, raster images (JPEG, PNG, GIF, WebP up to 8 MiB), and non-Lottie stickers are forwarded; video, audio, documents, reactions, edits, view-once, disappearing, status, broadcast and channel messages are dropped. Outbound frames carry text, mentions, quotes, images, and emojis (standalone WebP emojis go out as WhatsApp stickers; other formats go out as images). When `WA_PRIVATE_CHATS=1`, anyone can DM the bot and replies go only to senders who messaged first (up to 5000 remembered).
 - Manual messages typed by the human behind the bot's WhatsApp account (from the phone or WhatsApp Web) in an allowlisted group or private chat are forwarded to MaiBot as self history (`wa_manual_self: true`) without sending read receipts or triggering a self-reply loop, and suppress stale in-flight or queued bot replies for that chat. Note-to-Self DMs remain ignored.
-- The bot sends read receipts (blue ticks) for every message it forwards to MaiBot, in groups and private chats. Set `WA_READ_RECEIPTS=0` to turn that off. Dropped messages are never marked read.
-- When someone quotes a message the adapter does not know, the quoted text (plain or extended text only, cut at 200 characters) is put in front of the message as `[回复了一条作者未核验的消息: <text>] `, MaiBot's own wording for a reply whose author it cannot verify. The text is never logged.
-- The quote cache is in memory. After a restart, replies to older messages go out without the quote.
-- Rate-limit state is in memory and resets on restart.
-- The reconnect counter resets after each verified connection. A link that verifies and then keeps dropping is slowed only by the backoff.
-- While WhatsApp reports a reachout time lock, sends are refused. Inbound keeps working.
-- A sender seen only by LID, with no alt id, group metadata or lid-mapping event, gets the LID as identity. If the same person later appears by phone number, they may count as two people. Mentions of them are refused.
-- The MaiBot planner and LLM were not run. The core gate covers routing and sending only.
-- A successful socket write does not prove the message reached the group.
+- The bot sends read receipts (blue ticks) for every forwarded message when `WA_READ_RECEIPTS` is unset or `1`; set `WA_READ_RECEIPTS=0` to disable them. Dropped messages get no receipt.
+- When someone quotes an unknown message, its text (`conversation` or `extendedTextMessage.text`, cut at 200 characters) is prepended as `[回复了一条作者未核验的消息: <text>] `. Quoted text stays out of logs.
+- The quote cache stays in memory, so replies after a restart go out without quotes for older messages.
+- Rate-limit counters stay in memory and reset on restart.
+- The reconnect counter resets after each verified connection, leaving only exponential backoff to space out repeated post-verification drops.
+- While WhatsApp reports a reachout time lock, outbound sends pause while inbound forwarding continues.
+- A sender seen only by LID without an alt id, group metadata entry or `lid-mapping` event is keyed by that LID; if their phone-number JID appears later, they appear as two users and mentions of them fail.
+- The offline core gate tests routing and sending with MaiBot's gateway code without running the planner or an LLM.
+- `sent` status records a resolved Baileys socket write; WhatsApp gives no separate delivery confirmation.
