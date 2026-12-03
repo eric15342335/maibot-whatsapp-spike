@@ -30,7 +30,7 @@ test('extended text with mentions of self (via LID) and another member', async (
   assert.deepEqual(mai.frames[0].message_segment.data, [
     { type: 'at', data: BOT },
     { type: 'at', data: OTHER },
-    { type: 'text', data: '@999 @222 在吗' },
+    { type: 'text', data: '在吗' },
   ])
 })
 

@@ -251,6 +251,30 @@ test('inboundSegments: replies only to known same-group messages; mentions are d
     { type: 'text', data: 't' },
   ])
   assert.deepEqual(seg({ mentionedJid: 'not-array' }), [{ type: 'text', data: 't' }])
+  // WhatsApp's raw "@<number>" token becomes the at segment in its place; other numbers and emails stay text.
+  const raw = (text: string, context: object = { mentionedJid: [HUMAN, OTHER] }) =>
+    inboundSegments(BOT, A, { text, time: NOW_S, context }, s)
+  assert.deepEqual(raw('@111 owes @222 $5, not @1110 or a@111.example'), [
+    { type: 'at', data: HUMAN },
+    { type: 'text', data: 'owes' },
+    { type: 'at', data: OTHER },
+    { type: 'text', data: '$5, not @1110 or a@111.example' },
+  ])
+  assert.deepEqual(
+    raw('@111'),
+    [
+      { type: 'at', data: OTHER },
+      { type: 'at', data: HUMAN },
+    ],
+    'untyped mention goes first',
+  )
+  assert.deepEqual(
+    raw('看 @111', { ...replyTo, stanzaId: 'q2', quotedMessage: { conversation: '@111 旧' }, mentionedJid: [HUMAN] }),
+    [
+      { type: 'text', data: '[回复了一条作者未核验的消息: @111 旧] 看' },
+      { type: 'at', data: HUMAN },
+    ],
+  )
 })
 
 const q = (stanzaId: string, quotedMessage: object) => ({ stanzaId, participant: HUMAN, quotedMessage })

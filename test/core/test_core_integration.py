@@ -140,7 +140,7 @@ def test_inbound_frames_become_session_messages(bridge: AdapterBridge, monkeypat
     assert isinstance(at, AtComponent)
     assert at.target_user_id == BOT == cmd.account_id, "a mention of the bot equals the bot's own identity"
     assert isinstance(text, TextComponent)
-    assert text.text == "@999 你好"
+    assert text.text == "你好", "the at segment carries the mention, so the raw @<number> token is gone"
     assert cmd.message_info.user_info.user_id == HUMAN, "LID sender resolved through verified participantAlt"
     (qtext,) = quoted.raw_message.components
     assert isinstance(qtext, TextComponent)

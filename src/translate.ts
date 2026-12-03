@@ -246,7 +246,7 @@ export function inboundSegments(
 ): Segment[] {
   const segs: Segment[] = []
   const ctx = c.context
-  let text = c.text
+  let text = '' // text not yet in a segment: an unknown quote's preview, then the body up to the next mention
   if (
     typeof ctx?.stanzaId === 'string' &&
     STANZA_ID.test(ctx.stanzaId) &&
@@ -257,15 +257,31 @@ export function inboundSegments(
       const qid = messageKey(account, chat, dir.canonical(qp), ctx.stanzaId)
       const target = dir.replyTarget(chat, qid)
       if (target) segs.push({ type: 'reply', data: target })
-      else text = quotedPrefix(ctx.quotedMessage) + text
-    } else text = quotedPrefix(ctx.quotedMessage) + text
+      else text = quotedPrefix(ctx.quotedMessage)
+    } else text = quotedPrefix(ctx.quotedMessage)
   }
   const mentioned = Array.isArray(ctx?.mentionedJid) ? ctx.mentionedJid : []
+  const ats = new Map<string, string>() // the "@<number>" token WhatsApp writes in the text -> the mentioned user
   for (const j of new Set(mentioned.slice(0, MAX_SEGMENTS).map(normJid))) {
-    if (isUserJid(j)) segs.push({ type: 'at', data: dir.canonical(j) })
+    if (isUserJid(j)) ats.set(`@${jidDecode(j)!.user}`, dir.canonical(j))
   }
+  // A standalone mention token becomes its at segment in the same place, so the model reads names in sentence order.
+  const body: Segment[] = []
+  for (const part of c.text.split(/(?<!\S)(@\d+)/)) {
+    const id = ats.get(part)
+    if (!id) {
+      text += part
+      continue
+    }
+    if (text.trim()) body.push({ type: 'text', data: text.trim() })
+    body.push({ type: 'at', data: id })
+    text = ''
+  }
+  if (text.trim()) body.push({ type: 'text', data: text.trim() })
+  const placed = new Set(body.filter(b => b.type === 'at').map(b => b.data))
+  for (const id of new Set(ats.values())) if (!placed.has(id)) segs.push({ type: 'at', data: id })
   if (media) segs.push({ type: media.type, data: media.base64 })
-  if (text.trim()) segs.push({ type: 'text', data: text })
+  segs.push(...body)
   return segs
 }
 
