@@ -43,6 +43,8 @@ def test_overrides_reach_maibot(bot_dir: Path) -> None:
     """Every owned key exists in the pinned MaiBot's default configs, and MaiBot reads the new values back."""
     assert apply(bot_dir, OVERRIDES)
     config, _ = load_config_from_file(Config, bot_dir / BOT, CONFIG_VERSION)
+    assert config.response_splitter.mode == "llm"
+    assert config.response_splitter.max_split_num == 2
     assert config.response_splitter.enable_overflow_return_all
     assert not config.telemetry.enable
     typo = tomllib.loads((bot_dir / TYPO).read_text(encoding="utf-8"))
