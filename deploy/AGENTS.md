@@ -7,7 +7,8 @@ Everything goes through `deploy/wa.sh`. Run `deploy/wa.sh help` for the command 
 - Commands marked LIVE in `help` (`up`, `add-group`, `restart`, `groups`) connect to the live WhatsApp account. Run them when asked to deploy, pair, or operate the bot. Ask first only when the target group ID is ambiguous or when the request is limited to offline work. `groups` pauses a running adapter while fetching the group list and restarts it afterward.
 - Keep the secrets file, `MAIBOT_TOKEN`, and chat text from logs out of git and chat replies. `wa.sh logs maibot` hides the WebUI password; run `wa.sh webui` when asked for the login.
 - Only one WhatsApp connection may use a session at once, so do not run concurrent `groups` commands.
-- When changing settings, edit the secrets file, then run `configure` (MaiBot settings) and/or `restart` (adapter settings).
+- When changing settings, edit the secrets file, then run `configure` (MaiBot settings) and/or `restart` (adapter settings). `configure` rewrites everything it sets (model providers, task models, nickname, context size, chat prompts, `/clear` users, personality library), including WebUI changes to them.
+- MaiBot settings the repo owns live in `deploy/maibot_overrides.toml`: edit it, then run `wa.sh apply`. No restart needed.
 
 ## Common tasks
 
@@ -30,7 +31,7 @@ Everything goes through `deploy/wa.sh`. Run `deploy/wa.sh help` for the command 
 | Secrets and settings | path in `deploy/.env` (default `~/.maibot-wa/adapter.env`); keys listed below |
 | WhatsApp session, adapter state | Docker volumes `maibot-wa_wa-auth`, `maibot-wa_wa-state` |
 | MaiBot patches | `deploy/maibot_patches.py`, applied by `Dockerfile.maibot` (image `maibot-core:03347c9-wa`) and by the core gate's `conftest.py` |
-| MaiBot config | volume `maibot-wa_maibot-bots`, file `/MaiMBot/bots/<id>/config/bot_config.toml`; models in `/MaiMBot/host/model_catalog.toml` |
+| MaiBot config | volume `maibot-wa_maibot-bots`, file `/MaiMBot/bots/<id>/config/bot_config.toml`; models in `/MaiMBot/host/model_catalog.toml`; keys the repo owns in `deploy/maibot_overrides.toml` |
 | MaiBot file logs | volume `maibot-wa_maibot-bots`, `/MaiMBot/bots/<id>/logs/app_*.log.jsonl` (DEBUG, JSON lines, 5 MiB per file, 30 files). The bot runtime's log for the current run is the largest recent file (small files belong to plugin runners): `docker compose exec maibot sh -c 'cd /MaiMBot/bots/*/logs && tail -n 50 "$(ls -S app_*.jsonl \| head -1)"'` (run from `deploy/`). Files in `/MaiMBot/logs` (volume `maibot-logs`) belong to the host process and stay empty outside host errors. Keep chat text from these files out of replies |
 | Docker logs | `docker logs` and `wa.sh logs` rotate: 5 files of 10 MB per service (`logging` in `compose.yml`, applied when the container is recreated) |
 | MaiBot WebUI | http://127.0.0.1:18001 |

@@ -149,17 +149,25 @@ cmd_configure() {
   local was_up=; adapter_running && was_up=1
   compose restart maibot >/dev/null
   wait_maibot "$t"
+  cmd_apply
   # The adapter shares MaiBot's network, which a MaiBot restart replaces. Restart it too, or it cannot reconnect.
   if [[ -n $was_up ]]; then say "Restarting the adapter (it shares MaiBot's network)."; cmd_restart; fi
 }
 
+cmd_apply() { # MaiBot reloads changed config files itself, so no restart is needed
+  compose cp apply_overrides.py maibot:/tmp/apply_overrides.py >/dev/null 2>&1 || die "MaiBot not running; run: deploy/wa.sh up"
+  compose cp maibot_overrides.toml maibot:/tmp/maibot_overrides.toml >/dev/null 2>&1
+  compose exec -T maibot /MaiMBot/.venv/bin/python /tmp/apply_overrides.py
+}
+
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
-wait_maibot() { # wait_maibot [since]: wait for the ready line, optionally only lines after a timestamp
+wait_maibot() { # wait_maibot [since]: wait for the ready lines, optionally only lines after a timestamp
   local since=${1:+--since $1}
   for _ in $(seq 60); do
     # Avoid grep -q so Compose never hits SIGPIPE under pipefail on large logs.
-    compose logs $since maibot 2>&1 | grep -F 'Bot HTTP 服务已在宿主通道上启动' >/dev/null && return 0
+    # HTTP serves the adapter. The plugin line comes after plugins wrote their config files and their watcher started.
+    [[ $(compose logs $since maibot 2>&1 | grep -oE 'Bot HTTP 服务已在宿主通道上启动|个独立插件运行时' | sort -u | wc -l) == 2 ]] && return 0
     sleep 3
   done
   die "MaiBot did not become ready; run: deploy/wa.sh logs maibot"
@@ -181,6 +189,7 @@ cmd_up() { # LIVE: starts messaging in the allowlisted groups
   [[ $WA_GROUPS ]] || die "WA_GROUPS empty; run: deploy/wa.sh groups, then deploy/wa.sh add-group <id>"
   compose up -d maibot >/dev/null
   wait_maibot
+  cmd_apply
   local t; t=$(now)
   compose up -d adapter >/dev/null
   wait_adapter "$t"
@@ -290,6 +299,7 @@ Daily:
   errors                    recent errors from both services
   pause | resume            stop or restart message flow without stopping the process
   restart                   LIVE restart the adapter (after editing the secrets file)
+  apply                     write deploy/maibot_overrides.toml into MaiBot's config (up does this too)
   remove-group <id>         stop serving a group
   stop | down               stop the adapter | stop everything (data kept)
   webui                     MaiBot WebUI address and latest temporary password

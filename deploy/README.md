@@ -47,12 +47,18 @@ Press Ctrl+C to stop following.
 
 ## Change the model, nickname or reasoning effort
 
+`configure` rewrites every setting it sets, including model providers and profiles added in the WebUI. On a running deployment, change these in the WebUI instead.
+
 1. Edit the secrets file. Its path is in `deploy/.env`; the default is `~/.maibot-wa/adapter.env`.
 2. Apply the change (about 1 minute):
 
    ```bash
    deploy/wa.sh configure
    ```
+
+## Change a MaiBot setting the repo owns
+
+`deploy/maibot_overrides.toml` holds the MaiBot settings this repo sets after setup: reply splitting, telemetry and the typo plugin. Edit it, then run `deploy/wa.sh apply` (`up` runs it too). MaiBot reloads the changed files without a restart. A WebUI change to one of these keys lasts until the next apply. Everything else (models, providers, personality) belongs to the WebUI.
 
 ## New machine (about 20 minutes)
 

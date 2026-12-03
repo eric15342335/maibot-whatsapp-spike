@@ -1,0 +1,15 @@
+# MaiBot settings this repo owns. `wa.sh up` and `wa.sh apply` write them into the live config.
+# Each table name starts with a file path relative to the bot's folder (/MaiMBot/bots/<id>).
+# Everything not listed here (models, providers, personality, groups) belongs to the WebUI.
+# A WebUI change to a key listed here lasts until the next apply. No secrets or personal values in this file.
+
+["config/bot_config.toml".telemetry]
+enable = false
+
+# Off by default, MaiBot swaps a reply that splits into too many pieces for canned filler such as "()" or "懒得说".
+["config/bot_config.toml".response_splitter]
+enable_overflow_return_all = true
+
+# The built-in typo plugin misspells words and sends lone correction characters as quote replies.
+["config/builtin_plugins/chinese_typo/config.toml".plugin]
+enabled = false
