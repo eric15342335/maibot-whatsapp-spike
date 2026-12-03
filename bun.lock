@@ -6,6 +6,7 @@
       "name": "maibot-whatsapp-adapter",
       "dependencies": {
         "baileys": "7.0.0",
+        "sharp": "0.35.5",
         "ws": "8.22.1",
       },
       "devDependencies": {

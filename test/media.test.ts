@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import sharp from 'sharp'
 import { readBoundedMedia, runLive } from '../src/live.ts'
 import { MAX_IMAGE_BYTES, detectImageMime, inboundSegments } from '../src/translate.ts'
 import { Store } from '../src/store.ts'
@@ -178,8 +179,11 @@ test('outbound image and emoji segments send properly formatted WhatsApp media m
   )
   // Standalone WebP emoji -> WhatsApp sticker
   await out(frame('out-stk', A, [{ type: 'emoji', data: WEBP_BYTES.toString('base64') }]))
-  // GIF emoji -> WhatsApp image (stickers require WebP)
-  await out(frame('out-gif', A, [{ type: 'emoji', data: GIF_BYTES.toString('base64') }]))
+  // GIF emoji -> its first frame as a PNG image (WhatsApp clients do not show GIF images)
+  const gif = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'red' } })
+    .gif()
+    .toBuffer()
+  await out(frame('out-gif', A, [{ type: 'emoji', data: gif.toString('base64') }]))
   // WebP emoji with caption -> WhatsApp image (stickers cannot carry captions)
   await out(
     frame('out-webp-cap', A, [
@@ -198,7 +202,9 @@ test('outbound image and emoji segments send properly formatted WhatsApp media m
     mentions: [HUMAN_LID],
   })
   assert.deepEqual(wa.sends[2]!.content, { sticker: WEBP_BYTES })
-  assert.deepEqual(wa.sends[3]!.content, { image: GIF_BYTES, mimetype: 'image/gif' })
+  const sentGif = wa.sends[3]!.content as { image: Buffer; mimetype: string }
+  assert.equal(sentGif.mimetype, 'image/png')
+  assert.equal(detectImageMime(sentGif.image), 'image/png')
   assert.deepEqual(wa.sends[4]!.content, { image: WEBP_BYTES, mimetype: 'image/webp', caption: '哈哈' })
   assert.equal(logs.filter(l => l.event === 'sent' && l.media === 'sticker').length, 1)
   assert.equal(logs.filter(l => l.event === 'sent' && l.media === 'image').length, 4)
@@ -224,10 +230,23 @@ test('outbound rejects invalid media, multiple media segments, oversized payload
     ]),
   )
   await out(frame('b5', A, [{ type: 'image', data: overBuf.toString('base64') }]))
+  await out(frame('b6', A, [{ type: 'image', data: GIF_BYTES.toString('base64') }])) // GIF header, no frame to convert
+  const huge = await sharp({ create: { width: 4097, height: 4097, channels: 3, background: 'red' } })
+    .gif()
+    .toBuffer()
+  await out(frame('b7', A, [{ type: 'image', data: huge.toString('base64') }])) // small file, over the pixel cap
   assert.equal(wa.sends.length, 0)
   assert.deepEqual(
     logs.filter(l => l.event === 'reject').map(l => l.reason),
-    ['invalid-media', 'invalid-media', 'too-many-media', 'mention-unverified', 'invalid-media'],
+    [
+      'invalid-media',
+      'invalid-media',
+      'too-many-media',
+      'mention-unverified',
+      'invalid-media',
+      'invalid-media',
+      'invalid-media',
+    ],
   )
   // Exact MAX_IMAGE_BYTES succeeds.
   await out(frame('ok-exact', A, [{ type: 'image', data: exactBuf.toString('base64') }]))

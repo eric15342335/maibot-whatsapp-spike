@@ -2,6 +2,7 @@
 // Callers pass in both sockets, so this module opens no connections of its own.
 import { existsSync } from 'node:fs'
 import type { proto, WAMessage, WAMessageKey } from 'baileys'
+import sharp from 'sharp'
 import { GROUP_JID, LID_JID, PN_JID, type Limits } from './config.ts'
 import type { Store } from './store.ts'
 import {
@@ -760,6 +761,19 @@ export class Adapter {
     if (!parsed.ok) {
       if (parsed.reason !== 'custom') reject(parsed.reason)
       return
+    }
+    const media = parsed.value.media
+    if (media?.mimetype === 'image/gif') {
+      // WhatsApp clients do not show GIF images, so send the first frame as a PNG. The pixel cap bounds decode memory.
+      try {
+        media.data = await sharp(media.data, { limitInputPixels: 4096 * 4096 })
+          .png()
+          .toBuffer()
+        media.mimetype = 'image/png'
+      } catch {
+        return reject('invalid-media')
+      }
+      if (media.data.length > MAX_IMAGE_BYTES) return reject('invalid-media')
     }
     const gen = manualGen ?? this.#manualGen.get(parsed.value.group) ?? 0
     const plan: Planned = { ...parsed.value, arrived, manualGen: gen }
