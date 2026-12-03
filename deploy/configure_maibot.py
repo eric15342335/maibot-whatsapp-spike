@@ -17,6 +17,8 @@ DROP_LINE = "请不要输出违法违规内容，不要输出色情，暴力，�
 # task name: (max output tokens, hard timeout in seconds). Reasoning counts toward max_tokens on vLLM.
 # Measured 2026-11-13: utils hit 8192 on 19% of calls (person fact writeback); output runs about 57 tokens/s.
 TASKS = {"replyer": (16384, 600.0), "planner": (32768, 900.0), "utils": (32768, 900.0), "learner": (16384, 600.0)}
+# The built-in typo plugin's settings, relative to the bot's folder. MaiBot writes this file when the plugin first loads.
+TYPO = Path("config/builtin_plugins/chinese_typo/config.toml")
 
 
 def env(name: str, default: str) -> str:
@@ -90,6 +92,8 @@ def bot(doc) -> None:
     doc["maim_message"]["enabled"] = True
     doc["maim_message"]["auth_token"] = [os.environ["MAIBOT_TOKEN"]]
     doc["telemetry"]["enable"] = False
+    # Off by default, MaiBot swaps a reply that splits into too many pieces for canned filler such as "()" or "懒得说".
+    doc["response_splitter"]["enable_overflow_return_all"] = True
     # WhatsApp ids (comma-separated) allowed to send /clear, which resets the bot's short-term context in that chat.
     users = [f"whatsapp:{j.strip()}" for j in os.environ.get("BOT_CLEAR_USERS", "").split(",") if j.strip()]
     doc["plugin"]["command_permissions"] = {"core.clear": {"allow_users": users, "allow_chats": []}}
@@ -107,8 +111,15 @@ def bot(doc) -> None:
     personality["profiles"] = library
 
 
+def typo_off(doc) -> None:
+    # The built-in typo plugin misspells words and sends lone correction characters as quote replies.
+    doc["plugin"]["enabled"] = False
+
+
 (bot_dir,) = (ROOT / "bots").iterdir()
 edit(ROOT / "host" / "model_catalog.toml", catalog)
 edit(bot_dir / "config" / "model_config.toml", tasks)
 edit(bot_dir / "config" / "bot_config.toml", bot)
+if (bot_dir / TYPO).exists():  # wa.sh configure starts MaiBot first, so the file exists unless the plugin is gone
+    edit(bot_dir / TYPO, typo_off)
 print(f"bot_id={bot_dir.name}")
