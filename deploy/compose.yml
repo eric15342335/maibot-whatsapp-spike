@@ -19,7 +19,6 @@ services:
     ports:
       - "0.0.0.0:18001:8001" # WebUI and maim gateway
     volumes:
-      - maibot-config:/MaiMBot/config
       - maibot-data:/MaiMBot/data
       - maibot-plugin-data:/MaiMBot/data/plugins
       - maibot-plugins:/MaiMBot/plugins
@@ -68,7 +67,6 @@ services:
     restart: "no"
 
 volumes:
-  maibot-config:
   maibot-data:
   maibot-plugin-data:
   maibot-plugins:
