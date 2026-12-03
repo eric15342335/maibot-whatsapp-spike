@@ -20,6 +20,10 @@ Patch 2, manual self-message ingestion (`bot.py`, `heartflow_message_processor.p
 - Any pending `wait` tool call is cleanly resolved before appending history, pending user messages in `message_cache`
   move into history chronologically before the manual message, Focus-mode pending entries/waits for that chat are
   cleared, and in-flight planner requests are interrupted.
+
+Patch 4, typing time (`send_service.py`): MaiBot waits as if typing before each send, timed on the message's plain text,
+which includes the full text of a quoted message. A one-character reply to a long message waited many seconds. The wait
+now uses only the reply's own text.
 """
 
 # ruff: noqa: E501, RUF001  The blocks below match MaiBot's own lines and Chinese punctuation exactly.
@@ -36,6 +40,16 @@ RUNTIME = "src/maisaka/runtime.py"
 ENGINE = "src/maisaka/reasoning_engine.py"
 COMPAT = "src/llm_models/openai_compat.py"
 EMBED_MARKER = "WA adapter patch: private-network image embeddings"
+SEND = "src/services/send_service.py"
+TYPING_MARKER = "WA adapter patch: typing time from own text"
+
+TYPING_OLD = """        typing_time = calculate_typing_time(
+            input_string=message.processed_plain_text or "",
+"""
+TYPING_NEW = f"""        typed_text = "".join(c.text for c in components if isinstance(c, TextComponent)).strip()  # {TYPING_MARKER}
+        typing_time = calculate_typing_time(
+            input_string=typed_text or message.processed_plain_text or "",
+"""
 
 TRANSPORT_OLD = """        if address is not None and address.is_loopback:
             return
@@ -389,6 +403,7 @@ def patch(root: Path) -> None:
         ],
     )
     _apply_blocks(root / COMPAT, COMPAT, EMBED_MARKER, [(TRANSPORT_OLD, TRANSPORT_NEW, "image_transport")])
+    _apply_blocks(root / SEND, SEND, TYPING_MARKER, [(TYPING_OLD, TYPING_NEW, "typing_time")])
 
 
 if __name__ == "__main__":
