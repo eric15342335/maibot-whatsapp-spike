@@ -1,25 +1,24 @@
 """deploy/configure_maibot.py: the model catalog's reasoning effort."""
 
+import importlib.util
 from pathlib import Path
 from typing import Any
 
 import pytest
 import tomlkit
 
-SCRIPT = Path(__file__).resolve().parents[2] / "deploy" / "configure_maibot.py"
-
-
-def script() -> dict[str, Any]:
-    """The real script's definitions. The script edits files at import time, so only its definitions are loaded."""
-    source = SCRIPT.read_text(encoding="utf-8").split("(bot_dir,) =")[0]
-    scope: dict[str, Any] = {"__name__": "configure_maibot", "__file__": str(SCRIPT)}
-    exec(compile(source, str(SCRIPT), "exec"), scope)  # noqa: S102  # pylint: disable=exec-used
-    return scope
+_spec = importlib.util.spec_from_file_location(
+    "configure_maibot", Path(__file__).resolve().parents[2] / "deploy" / "configure_maibot.py"
+)
+assert _spec is not None
+assert _spec.loader is not None
+_module = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_module)
 
 
 def build_catalog() -> dict[str, Any]:
     doc = tomlkit.document()
-    script()["catalog"](doc)
+    _module.catalog(doc)
     return doc.unwrap()
 
 

@@ -108,8 +108,9 @@ def bot(doc) -> None:
     personality["profiles"] = library
 
 
-(bot_dir,) = (ROOT / "bots").iterdir()
-edit(ROOT / "host" / "model_catalog.toml", catalog)
-edit(bot_dir / "config" / "model_config.toml", tasks)
-edit(bot_dir / "config" / "bot_config.toml", bot)
-print(f"bot_id={bot_dir.name}")
+if __name__ == "__main__":
+    (bot_dir,) = (ROOT / "bots").iterdir()
+    edit(ROOT / "host" / "model_catalog.toml", catalog)
+    edit(bot_dir / "config" / "model_config.toml", tasks)
+    edit(bot_dir / "config" / "bot_config.toml", bot)
+    print(f"bot_id={bot_dir.name}")
