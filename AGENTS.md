@@ -1,6 +1,6 @@
 # Agent guide
 
-WhatsApp group adapter for MaiBot (TypeScript, Baileys). Human docs: `README.md`. Contracts and review log: `docs/notes.md`.
+WhatsApp group adapter for MaiBot (TypeScript, Baileys). Human docs: `README.md`. Contracts and design notes: `docs/notes.md`.
 
 ## Pick your task
 
