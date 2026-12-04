@@ -411,20 +411,6 @@ test('parseOutbound: accepted shapes', () => {
   assert.equal(accepted(out([{ type: 'text', data: 'x'.repeat(LIMIT) }])).text.length, LIMIT)
 })
 
-test('store: reservations written before the no-echo change still quote by WhatsApp key', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'wa-legacy-'))
-  const legacy = { status: 'sent', actual: K(A, BOT, 'L1'), at: NOW }
-  const state = { v: 1, account: BOT, canon: {}, pairs: {}, members: {}, seen: {}, outbound: { [`${A}|old`]: legacy } }
-  writeFileSync(join(dir, 'state.json'), JSON.stringify(state))
-  const s = new Store(dir, BOT, { now: () => NOW })
-  assert.equal(s.replyTarget(A, K(A, BOT, 'L1')), K(A, BOT, 'L1'), 'MaiBot renamed these in its database')
-  assert.equal(s.ownActual(A, 'old'), K(A, BOT, 'L1'))
-  s.setOutbound(`${A}|new`, 'sent', K(A, BOT, 'N1'))
-  assert.equal(s.replyTarget(A, K(A, BOT, 'N1')), 'new')
-  s.setOutbound(`${A}|unc`, 'uncertain')
-  assert.equal(s.ownActual(A, 'unc'), undefined, 'only confirmed sends can be quoted')
-})
-
 test('parseOutbound: the bot quoting its own message by MaiBot id', () => {
   assert.equal(accepted(out([{ type: 'reply', data: 'mine' }, T])).quoteKey, K(A, BOT, 'M1'))
   assert.equal(accepted(out([{ type: 'reply', data: 'unknown' }, T])).quoteKey, undefined)

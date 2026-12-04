@@ -7,10 +7,8 @@ import { isUserJid as isUser, type Directory } from './translate.ts'
 
 // failed: the send promise rejected after the adapter had given up waiting, so WhatsApp did not post it.
 export type OutboundStatus = 'reserved' | 'sent' | 'uncertain' | 'failed'
-// byMid: MaiBot knows this message by its own id. Records written before that change were echoed, so MaiBot's
-// database holds the WhatsApp key for them instead.
 // retried: the one allowed retry of this frame has been started. It stays set across restarts.
-type Outbound = { status: OutboundStatus; actual?: string; at: number; byMid?: true; retried?: true }
+type Outbound = { status: OutboundStatus; actual?: string; at: number; retried?: true }
 
 type State = {
   v: 1
@@ -172,7 +170,6 @@ export class Store implements Directory {
     this.s.outbound[key] = {
       status,
       at: this.now(),
-      byMid: true,
       ...(actual ? { actual } : {}),
       ...(retried || was ? { retried: true as const } : {}),
     }
@@ -197,7 +194,7 @@ export class Store implements Directory {
     if (this.seen(key)) return key
     const prefix = `${chat}|`
     for (const [k, o] of Object.entries(this.s.outbound)) {
-      if (o.actual === key && k.startsWith(prefix)) return o.byMid ? k.slice(prefix.length) : key
+      if (o.actual === key && k.startsWith(prefix)) return k.slice(prefix.length)
     }
     return undefined
   }
