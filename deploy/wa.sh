@@ -58,6 +58,8 @@ adapter_running() {
   id=$(compose ps -q --status running adapter) || die "could not check adapter status"
   [[ -n $id ]]
 }
+# The adapter's kill file, chosen as in src/config.ts: WA_KILL_FILE, or KILL in the state directory.
+kill_file() { load_env; echo "${WA_KILL_FILE:-${WA_STATE_DIR:-/data/state}/KILL}"; }
 strip() { sed -u 's/\x1b\[[0-9;]*m//g'; }
 
 cmd_init() {
@@ -260,7 +262,7 @@ cmd_status() {
   compose ps --format '{{.Service}}: {{.State}} ({{.Status}})'
   if adapter_running; then
     compose logs --no-log-prefix adapter 2>&1 | grep -oE '"event":"whatsapp-open".*' | tail -1 | sed 's/^/last open: /'
-    compose exec -T adapter test -e /data/state/KILL && echo "traffic: PAUSED (wa.sh resume)" || echo "traffic: flowing"
+    compose exec -T adapter test -e "$(kill_file)" && echo "traffic: PAUSED (wa.sh resume)" || echo "traffic: flowing"
   fi
   load_env
   echo "groups: ${WA_GROUPS:-none}"
@@ -269,8 +271,8 @@ cmd_status() {
     echo "llm: up ($llm)" || echo "llm: DOWN ($llm)"
 }
 
-cmd_pause() { compose exec -T adapter touch /data/state/KILL && say "paused: no messages in or out"; }
-cmd_resume() { compose exec -T adapter rm -f /data/state/KILL && say "resumed"; }
+cmd_pause() { local f; f=$(kill_file); compose exec -T adapter touch "$f" && say "paused: no messages in or out"; }
+cmd_resume() { local f; f=$(kill_file); compose exec -T adapter rm -f "$f" && say "resumed"; }
 cmd_stop() { compose stop adapter >/dev/null && say "adapter stopped (MaiBot still running)"; }
 cmd_down() { compose down && say "all stopped; volumes kept"; }
 cmd_webui() {

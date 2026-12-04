@@ -220,6 +220,17 @@ def test_wa_sh_init_handles_existing_dotenv_and_remove_group_handles_last_group(
     assert "WA_GROUPS=\n" in env_path.read_text(encoding="utf-8")
 
 
+def test_wa_sh_pause_and_resume_use_the_kill_file_the_adapter_reads(tmp_path: Path) -> None:
+    secrets = tmp_path / "adapter.env"
+    dot_env = f"WA_LINUX_HOST_GATEWAY=0\nWA_ENV_FILE={secrets}\n".encode()
+    for env_line, path in (("WA_KILL_FILE=/data/state/STOP\n", "/data/state/STOP"), ("", "/data/state/KILL")):
+        secrets.write_text(env_line, encoding="utf-8")
+        for command, action in (("pause", "touch"), ("resume", "rm -f")):
+            proc, calls, _ = _run_wa(tmp_path, [command], WaRunOpts(dot_env=dot_env))
+            assert proc.returncode == 0, proc.stderr
+            assert any(call.endswith(f"exec -T adapter {action} {path}") for call in calls), calls
+
+
 def test_docs_and_templates_use_lf_and_no_em_dashes() -> None:
     checked = [
         ROOT / ".env.example",
