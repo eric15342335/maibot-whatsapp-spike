@@ -3,7 +3,7 @@
 import { jidNormalizedUser } from 'baileys'
 import { redact, type Log } from './adapter.ts'
 import type { ProxyConfig } from './config.ts'
-import { AUTH_FILES, baileysLogger, secureDir, type LiveDeps } from './live.ts'
+import { AUTH_FILES, RESTART_REQUIRED, baileysLogger, secureDir, type LiveDeps } from './live.ts'
 import { createWaProxyTransport } from './proxy.ts'
 
 type GroupsSocket = {
@@ -19,7 +19,6 @@ type GroupsDeps = Pick<LiveDeps, 'useMultiFileAuthState' | 'onPairingCode'> & {
   makeWASocket(opts: Record<string, unknown>): GroupsSocket
 }
 
-const RESTART_REQUIRED = 515 // WhatsApp closes the socket once right after pairing and expects a reconnect
 const MAX_RESTARTS = 3
 
 /** Resolves to an exit code: 0 after printing the groups, 1 on any failure. */

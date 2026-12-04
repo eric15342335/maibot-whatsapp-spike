@@ -14,6 +14,19 @@ const printPairingCode = (code: string): void => {
   process.stderr.write(`Pairing code (enter on the phone under Linked devices): ${code}\n`)
 }
 
+/** Runs a config loader. A ConfigError is logged and gives undefined, so the caller exits with code 78. */
+function loadOrLog<T>(load: () => T): T | undefined {
+  try {
+    return load()
+  } catch (e) {
+    if (e instanceof ConfigError) {
+      log('config-invalid', { reason: e.message })
+      return undefined
+    }
+    throw e
+  }
+}
+
 export async function main(argv: string[], env: NodeJS.ProcessEnv): Promise<number> {
   const listOnly = argv.includes('--list-groups')
   if (!argv.includes('--live') && !listOnly) {
@@ -33,17 +46,9 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv): Promise<numb
       log('refused', { reason: `--list-groups needs WA_BOT_JID, an absolute WA_AUTH_DIR and WA_LIVE_ACK=${LIVE_ACK}` })
       return 78
     }
-    let proxy
-    try {
-      proxy = loadProxyConfig(env)
-      useProxyForBunFetch(proxy, process.env)
-    } catch (e) {
-      if (e instanceof ConfigError) {
-        log('config-invalid', { reason: e.message })
-        return 78
-      }
-      throw e
-    }
+    const proxy = loadOrLog(() => loadProxyConfig(env))
+    if (!proxy) return 78
+    useProxyForBunFetch(proxy, process.env)
     const { listGroups } = await import('./groups.ts')
     const baileys = await import('baileys')
     return listGroups(
@@ -57,17 +62,9 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv): Promise<numb
       line => process.stdout.write(line + '\n'),
     )
   }
-  let cfg
-  try {
-    cfg = loadConfig(env)
-    useProxyForBunFetch(cfg.proxy, process.env)
-  } catch (e) {
-    if (e instanceof ConfigError) {
-      log('config-invalid', { reason: e.message })
-      return 78
-    }
-    throw e
-  }
+  const cfg = loadOrLog(() => loadConfig(env))
+  if (!cfg) return 78
+  useProxyForBunFetch(cfg.proxy, process.env)
   if (env.WA_LIVE_ACK !== LIVE_ACK) {
     log('refused', { reason: `set WA_LIVE_ACK=${LIVE_ACK} after operator approval and informed group consent` })
     return 78
@@ -81,7 +78,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv): Promise<numb
       makeWASocket: baileys.makeWASocket as any,
       useMultiFileAuthState: baileys.useMultiFileAuthState as any,
       downloadMediaMessage: baileys.downloadMediaMessage as any,
-      onPairingCode: code => process.stderr.write(`Pairing code (enter on the phone under Linked devices): ${code}\n`),
+      onPairingCode: printPairingCode,
     },
     log,
   )

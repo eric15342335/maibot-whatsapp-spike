@@ -17,7 +17,7 @@ const FATAL = new Map([
   [411, 'multidevice-mismatch'],
   [500, 'bad-session'],
 ])
-const RESTART_REQUIRED = 515
+export const RESTART_REQUIRED = 515 // WhatsApp closes the socket once right after pairing and expects a reconnect
 export const MAX_RECONNECTS = 8
 
 /** Errors that stop the runtime instead of triggering a reconnect. */
