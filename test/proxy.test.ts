@@ -4,7 +4,6 @@ import assert from 'node:assert/strict'
 import { execFile, execFileSync, spawnSync } from 'node:child_process'
 import { EventEmitter, once } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import http from 'node:http'
 import https from 'node:https'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
@@ -79,7 +78,6 @@ async function startHttpConnectProxy(
     rejectStatus?: number
     dropMidHandshake?: boolean
     hang?: boolean
-    allowPlainHttp?: boolean
   } = {},
 ) {
   const requests: ProxyLog[] = []
@@ -131,32 +129,6 @@ async function startHttpConnectProxy(
         client.on('error', () => upstream.destroy())
         return
       }
-      if (opts.allowPlainHttp) {
-        const u = new URL(target)
-        const upstreamReq = http.request(
-          {
-            hostname: u.hostname,
-            port: Number(u.port || 80),
-            path: `${u.pathname}${u.search}`,
-            method,
-            headers: { host: u.host },
-          },
-          upstreamRes => {
-            const chunks: Buffer[] = []
-            upstreamRes.on('data', c => chunks.push(c as Buffer))
-            upstreamRes.on('end', () => {
-              const body = Buffer.concat(chunks)
-              client.end(
-                `HTTP/1.1 ${upstreamRes.statusCode ?? 200} OK\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n` +
-                  body.toString('utf8'),
-              )
-            })
-          },
-        )
-        upstreamReq.on('error', () => client.destroy())
-        upstreamReq.end(rest)
-        return
-      }
       client.end('HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n')
     }
     client.on('data', onData)
@@ -178,154 +150,6 @@ async function startHttpConnectProxy(
   }
 }
 
-type Socks5Log = {
-  atyp: number
-  host: string
-  port: number
-  user?: string
-  pass?: string
-}
-
-function readExact(sock: net.Socket, n: number, stash: { buf: Buffer }): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    const check = () => {
-      if (stash.buf.length >= n) {
-        const out = stash.buf.subarray(0, n)
-        stash.buf = stash.buf.subarray(n)
-        cleanup()
-        resolve(out)
-      }
-    }
-    const onData = (chunk: Buffer) => {
-      stash.buf = Buffer.concat([stash.buf, chunk])
-      check()
-    }
-    const onErr = (e: Error) => {
-      cleanup()
-      reject(e)
-    }
-    const onEnd = () => {
-      cleanup()
-      reject(new Error('eof'))
-    }
-    const cleanup = () => {
-      sock.off('data', onData)
-      sock.off('error', onErr)
-      sock.off('close', onEnd)
-    }
-    sock.on('data', onData)
-    sock.on('error', onErr)
-    sock.on('close', onEnd)
-    check()
-  })
-}
-
-async function startSocks5Proxy(
-  opts: {
-    username?: string
-    password?: string
-    rejectCode?: number
-    dropMidHandshake?: boolean
-  } = {},
-) {
-  const requests: Socks5Log[] = []
-  const sockets = new Set<net.Socket>()
-  const needAuth = opts.username !== undefined || opts.password !== undefined
-
-  const server = net.createServer(client => {
-    sockets.add(client)
-    client.once('close', () => sockets.delete(client))
-    ;(async () => {
-      const stash = { buf: Buffer.alloc(0) }
-      const head = await readExact(client, 2, stash)
-      if (head[0] !== 0x05) return client.destroy()
-      const methods = await readExact(client, head[1]!, stash)
-      if (opts.dropMidHandshake) return client.destroy()
-      if (needAuth) {
-        if (!methods.includes(0x02)) {
-          client.end(Buffer.from([0x05, 0xff]))
-          return
-        }
-        client.write(Buffer.from([0x05, 0x02]))
-        const authHead = await readExact(client, 2, stash)
-        const user = (await readExact(client, authHead[1]!, stash)).toString('utf8')
-        const passLen = (await readExact(client, 1, stash))[0]!
-        const pass = (await readExact(client, passLen, stash)).toString('utf8')
-        if (user !== (opts.username ?? '') || pass !== (opts.password ?? '')) {
-          client.end(Buffer.from([0x01, 0x01]))
-          return
-        }
-        client.write(Buffer.from([0x01, 0x00]))
-        const reqHead = await readExact(client, 4, stash)
-        const atyp = reqHead[3]!
-        const { host, port } = await parseTarget(client, atyp, stash)
-        requests.push({ atyp, host, port, user, pass })
-        await finishSocksConnect(client, host, port, stash, opts.rejectCode)
-      } else {
-        client.write(Buffer.from([0x05, 0x00]))
-        const reqHead = await readExact(client, 4, stash)
-        const atyp = reqHead[3]!
-        const { host, port } = await parseTarget(client, atyp, stash)
-        requests.push({ atyp, host, port })
-        await finishSocksConnect(client, host, port, stash, opts.rejectCode)
-      }
-    })().catch(() => client.destroy())
-  })
-
-  server.listen(0, '127.0.0.1')
-  await once(server, 'listening')
-  const port = (server.address() as net.AddressInfo).port
-  return {
-    port,
-    requests,
-    close: async () => {
-      for (const s of sockets) s.destroy()
-      await new Promise<void>(r => server.close(() => r()))
-    },
-  }
-}
-
-async function parseTarget(
-  client: net.Socket,
-  atyp: number,
-  stash: { buf: Buffer },
-): Promise<{ host: string; port: number }> {
-  let host = ''
-  if (atyp === 0x01) {
-    const b = await readExact(client, 4, stash)
-    host = `${b[0]}.${b[1]}.${b[2]}.${b[3]}`
-  } else if (atyp === 0x03) {
-    const len = (await readExact(client, 1, stash))[0]!
-    host = (await readExact(client, len, stash)).toString('ascii')
-  } else {
-    throw new Error(`unexpected atyp ${atyp}`)
-  }
-  const portBuf = await readExact(client, 2, stash)
-  return { host, port: portBuf.readUInt16BE(0) }
-}
-
-async function finishSocksConnect(
-  client: net.Socket,
-  host: string,
-  port: number,
-  stash: { buf: Buffer },
-  rejectCode?: number,
-) {
-  if (rejectCode !== undefined) {
-    client.end(Buffer.from([0x05, rejectCode, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
-    return
-  }
-  const connectHost = host === 'localhost' ? '127.0.0.1' : host
-  const upstream = net.connect({ host: connectHost, port }, () => {
-    client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]))
-    if (stash.buf.length > 0) upstream.write(stash.buf)
-    client.pipe(upstream)
-    upstream.pipe(client)
-  })
-  upstream.on('error', () => client.destroy())
-  client.on('error', () => upstream.destroy())
-}
-
 // 1. Config validation and precedence
 
 test('proxy config: unset defaults to direct; WA_PROXY and standard env vars follow clear precedence', () => {
@@ -335,15 +159,11 @@ test('proxy config: unset defaults to direct; WA_PROXY and standard env vars fol
   for (const url of [
     'http://127.0.0.1:12345',
     'https://127.0.0.1:12345',
-    'socks5://127.0.0.1:12345',
-    'socks5h://127.0.0.1:12345',
     'http://user:pass@127.0.0.1:12345',
     'http://user:my%20pass@127.0.0.1:12345',
-    'socks5://u%40corp:p%3Ass@127.0.0.1:1080',
     'http://[::1]:12345',
     'http://proxy.local',
     'https://proxy.local/',
-    'socks5://proxy.local',
   ]) {
     const p = loadConfig({ ...BASE, WA_PROXY: url }).proxy
     assert.equal(p.httpsProxy, url)
@@ -351,28 +171,28 @@ test('proxy config: unset defaults to direct; WA_PROXY and standard env vars fol
   }
 
   const override = loadProxyConfig({
-    WA_PROXY: 'socks5://127.0.0.1:1080',
+    WA_PROXY: 'http://127.0.0.1:1080',
     HTTPS_PROXY: 'http://127.0.0.1:9999',
     HTTP_PROXY: 'http://127.0.0.1:8888',
     ALL_PROXY: 'http://127.0.0.1:7777',
     NO_PROXY: ' localhost , .Internal.Local , 127.0.0.1 ',
   })
-  assert.equal(override.httpsProxy, 'socks5://127.0.0.1:1080')
-  assert.equal(override.httpProxy, 'socks5://127.0.0.1:1080')
+  assert.equal(override.httpsProxy, 'http://127.0.0.1:1080')
+  assert.equal(override.httpProxy, 'http://127.0.0.1:1080')
   assert.deepEqual(override.noProxy, ['localhost', '.internal.local', '127.0.0.1'])
 
   const std = loadProxyConfig({
     HTTPS_PROXY: 'http://127.0.0.1:12345',
     https_proxy: 'http://127.0.0.1:11111',
     HTTP_PROXY: 'http://127.0.0.1:12346',
-    ALL_PROXY: 'socks5://127.0.0.1:1080',
+    ALL_PROXY: 'http://127.0.0.1:1080',
   })
   assert.equal(std.httpsProxy, 'http://127.0.0.1:12345')
   assert.equal(std.httpProxy, 'http://127.0.0.1:12346')
 
-  const fallback = loadProxyConfig({ all_proxy: 'socks5h://127.0.0.1:1080', no_proxy: 'example.com' })
-  assert.equal(fallback.httpsProxy, 'socks5h://127.0.0.1:1080')
-  assert.equal(fallback.httpProxy, 'socks5h://127.0.0.1:1080')
+  const fallback = loadProxyConfig({ all_proxy: 'http://127.0.0.1:1080', no_proxy: 'example.com' })
+  assert.equal(fallback.httpsProxy, 'http://127.0.0.1:1080')
+  assert.equal(fallback.httpProxy, 'http://127.0.0.1:1080')
   assert.deepEqual(fallback.noProxy, ['example.com'])
 })
 
@@ -391,10 +211,8 @@ test('proxy config: invalid URLs, schemes, ports, paths, or credentials fail nam
     [{ WA_PROXY: `http://${secretUser}:${secretPass}@127.0.0.1:12345?token=abc` }, 'WA_PROXY'],
     [{ WA_PROXY: `http://${secretUser}:${secretPass}@127.0.0.1:12345#frag` }, 'WA_PROXY'],
     [{ WA_PROXY: `http://${secretUser}:${secretPass}@127.0.0.1:12345\r\nX-Test: 1` }, 'WA_PROXY'],
-    [{ WA_PROXY: `socks5://${'u'.repeat(256)}:${secretPass}@127.0.0.1:1080` }, 'WA_PROXY'],
-    [{ WA_PROXY: `socks5://${secretUser}@127.0.0.1:1080` }, 'WA_PROXY'],
-    [{ WA_PROXY: `socks5://:${secretPass}@127.0.0.1:1080` }, 'WA_PROXY'],
-    [{ WA_PROXY: `socks5://host%20name:1080` }, 'WA_PROXY'],
+    [{ WA_PROXY: `socks5://${secretUser}:${secretPass}@127.0.0.1:1080` }, 'WA_PROXY'],
+    [{ WA_PROXY: `socks5h://${secretUser}:${secretPass}@127.0.0.1:1080` }, 'WA_PROXY'],
     [{ WA_PROXY: `http://${secretUser}%3Aextra:${secretPass}@127.0.0.1:12345` }, 'WA_PROXY'],
     [{ WA_PROXY: `http://${secretUser}:${secretPass}%0a@127.0.0.1:12345` }, 'WA_PROXY'],
     [{ HTTPS_PROXY: `socks4://${secretUser}:${secretPass}@127.0.0.1:1080` }, 'HTTPS_PROXY'],
@@ -408,7 +226,7 @@ test('proxy config: invalid URLs, schemes, ports, paths, or credentials fail nam
       (e: unknown) => {
         assert.ok(e instanceof ConfigError)
         assert.ok(e.message.includes(varName), `${varName} missing from ${e.message}`)
-        for (const secret of [secretUser, secretPass, 'secret-path', '127.0.0.1', 'socks4', 'ftp'])
+        for (const secret of [secretUser, secretPass, 'secret-path', '127.0.0.1', 'socks', 'ftp'])
           assert.ok(!e.message.includes(secret), `leaked ${secret} in ${e.message}`)
         return true
       },
@@ -440,14 +258,14 @@ test('main --list-groups rejects invalid proxy config with exit code 78 without 
   assert.ok(!out.includes('topsecretpass'))
 })
 
-test('on Bun, fetch gets the proxy through HTTPS_PROXY, HTTP_PROXY and NO_PROXY; SOCKS is refused; Node is untouched', () => {
+test('on Bun, fetch gets the proxy through HTTPS_PROXY, HTTP_PROXY and NO_PROXY; Node is untouched', () => {
   const proxyUrl = 'http://alice:topsecretpass@127.0.0.1:12345'
   const cfg = loadProxyConfig({
     WA_PROXY: proxyUrl,
     NO_PROXY: 'media.local,.corp.example,10.0.0.0/8,a.test b.test',
   })
 
-  // Node: the agents and the fetch dispatcher already carry the proxy, so the environment stays as it was.
+  // Node: the environment stays as it was.
   const nodeEnv: NodeJS.ProcessEnv = { WA_PROXY: proxyUrl }
   useProxyForBunFetch(cfg, nodeEnv, false)
   assert.deepEqual(nodeEnv, { WA_PROXY: proxyUrl })
@@ -492,27 +310,11 @@ test('on Bun, fetch gets the proxy through HTTPS_PROXY, HTTP_PROXY and NO_PROXY;
   const direct: NodeJS.ProcessEnv = {}
   useProxyForBunFetch(loadProxyConfig(direct), direct, true)
   assert.deepEqual(direct, {})
-
-  // SOCKS: Bun's fetch cannot use it, so refuse instead of letting media requests go direct. No secret in the message.
-  for (const url of ['socks5://alice:topsecretpass@127.0.0.1:1080', 'socks5h://127.0.0.1:1080']) {
-    const env: NodeJS.ProcessEnv = { WA_PROXY: url }
-    assert.throws(
-      () => useProxyForBunFetch(loadProxyConfig(env), env, true),
-      (e: unknown) => {
-        assert.ok(e instanceof ConfigError)
-        assert.match(e.message, /SOCKS/)
-        for (const secret of ['alice', 'topsecretpass', '127.0.0.1', '1080'])
-          assert.ok(!e.message.includes(secret), `leaked ${secret} in ${e.message}`)
-        return true
-      },
-    )
-    assert.deepEqual(env, { WA_PROXY: url }, 'nothing is changed before refusing')
-  }
 })
 
 // Real Bun in a child process: Bun's own fetch and the default runtime detection. test/guard.ts does not cover the
 // child, so it only gets loopback addresses: even if the SOCKS refusal broke, its WhatsApp socket could only reach
-// the dead loopback SOCKS port, and no fetch runs before a WhatsApp login.
+// a dead loopback port, and no fetch runs before a WhatsApp login.
 const REPO = fileURLToPath(new URL('..', import.meta.url))
 const hasBun = spawnSync('bun', ['--version']).status === 0
 const runBun = (args: string[], env: NodeJS.ProcessEnv) =>
@@ -578,7 +380,7 @@ console.log(await settle(fetch(base + '/upload', { method: 'POST', body: new Blo
     ] as const) {
       const r = await runBun([...args], env)
       assert.equal(r.code, 78, `${args.join(' ')}: ${r.out}`)
-      assert.match(r.out, /config-invalid.*SOCKS/)
+      assert.match(r.out, /config-invalid.*WA_PROXY/)
       assert.ok(!r.out.includes('alice') && !r.out.includes('topsecretpass'), r.out)
     }
   },
@@ -634,9 +436,9 @@ test('shouldBypassProxy matches exact hosts, subdomains, ports, wildcards and IP
   assert.equal(shouldBypassProxy('::1', 8001, ['[0:0:0:0:0:0:0:1]']), true)
 })
 
-// 3. Real loopback tunneling: HTTP CONNECT, HTTPS CONNECT, SOCKS5, failure handling
+// 3. Real loopback tunneling: HTTP CONNECT, HTTPS CONNECT, failure handling
 
-test('loopback HTTP CONNECT proxy tunnels WebSocket (agent), https.request (fetchAgent) and fetch (dispatcher)', async t => {
+test('loopback HTTP CONNECT proxy tunnels WebSocket (agent) and https.request (fetchAgent)', async t => {
   const certs = makeLoopbackCert()
   t.after(certs.cleanup)
 
@@ -656,19 +458,8 @@ test('loopback HTTP CONNECT proxy tunnels WebSocket (agent), https.request (fetc
     await new Promise<void>(r => httpsServer.close(() => r()))
   })
 
-  const plainServer = http.createServer((req, res) => {
-    res.writeHead(200, { 'content-type': 'text/plain' })
-    res.end(`plain:${req.url}`)
-  })
-  plainServer.listen(0, '127.0.0.1')
-  await once(plainServer, 'listening')
-  const plainPort = (plainServer.address() as net.AddressInfo).port
-  t.after(async () => {
-    await new Promise<void>(r => plainServer.close(() => r()))
-  })
-
   const expectedAuth = 'Basic ' + Buffer.from('user@corp:p:ass').toString('base64')
-  const proxy = await startHttpConnectProxy({ expectedAuth, allowPlainHttp: true })
+  const proxy = await startHttpConnectProxy({ expectedAuth })
   t.after(proxy.close)
 
   const proxyUrl = `http://user%40corp:p%3Aass@127.0.0.1:${proxy.port}`
@@ -709,21 +500,7 @@ test('loopback HTTP CONNECT proxy tunnels WebSocket (agent), https.request (fetc
   })
   assert.equal(uploadBody, 'https:POST:/mms/image')
 
-  // Native fetch() via dispatcher (as Baileys getHttpStream uses for history sync and app-state patches)
-  const fetchRes = await fetch(`https://127.0.0.1:${tlsPort}/history`, {
-    dispatcher: transport.dispatcher,
-  } as RequestInit)
-  assert.equal(fetchRes.status, 200)
-  assert.equal(await fetchRes.text(), 'https:GET:/history')
-
-  // Plain http:// fetch via dispatcher
-  const plainRes = await fetch(`http://127.0.0.1:${plainPort}/check`, {
-    dispatcher: transport.dispatcher,
-  } as RequestInit)
-  assert.equal(plainRes.status, 200)
-  assert.equal(await plainRes.text(), 'plain:/check')
-
-  assert.equal(proxy.requests.length, 4)
+  assert.equal(proxy.requests.length, 2)
   assert.equal(proxy.requests[0]!.method, 'CONNECT')
   assert.equal(proxy.requests[0]!.authority, `127.0.0.1:${tlsPort}`)
   assert.equal(proxy.requests[0]!.proxyAuth, expectedAuth)
@@ -768,59 +545,7 @@ test('loopback HTTPS proxy (TLS to proxy + CONNECT) tunnels WebSocket', async t 
   assert.equal(blocked.length, 0)
 })
 
-test('loopback SOCKS5 proxy tunnels WebSocket and fetch with remote hostname (ATYP=0x03) and auth', async t => {
-  const certs = makeLoopbackCert()
-  t.after(certs.cleanup)
-
-  const httpsServer = https.createServer({ key: certs.key, cert: certs.cert }, (_req, res) => {
-    res.writeHead(200)
-    res.end('socks5-ok')
-  })
-  const wss = new WebSocketServer({ server: httpsServer, path: '/ws/chat' })
-  wss.on('connection', ws => {
-    ws.on('message', d => ws.send(`socks5:${d.toString()}`))
-  })
-  httpsServer.listen(0, '127.0.0.1')
-  await once(httpsServer, 'listening')
-  const tlsPort = (httpsServer.address() as net.AddressInfo).port
-  t.after(async () => {
-    wss.close()
-    await new Promise<void>(r => httpsServer.close(() => r()))
-  })
-
-  const proxy = await startSocks5Proxy({ username: 'wa-user', password: 'wa-password' })
-  t.after(proxy.close)
-
-  const transport = createWaProxyTransport(
-    loadProxyConfig({ WA_PROXY: `socks5h://wa-user:wa-password@127.0.0.1:${proxy.port}` }),
-    { tls: { ca: certs.cert } },
-  )
-  assert.ok(transport)
-  t.after(() => transport.destroy())
-
-  const ws = new WebSocket(`wss://localhost:${tlsPort}/ws/chat`, { agent: transport.agent, ca: certs.cert })
-  await once(ws, 'open')
-  ws.send('hello')
-  const [reply] = await once(ws, 'message')
-  assert.equal(reply.toString(), 'socks5:hello')
-  ws.close()
-  await once(ws, 'close')
-
-  const res = await fetch(`https://localhost:${tlsPort}/blob`, {
-    dispatcher: transport.dispatcher,
-  } as RequestInit)
-  assert.equal(res.status, 200)
-  assert.equal(await res.text(), 'socks5-ok')
-
-  assert.equal(proxy.requests.length, 2)
-  assert.equal(proxy.requests[0]!.atyp, 0x03, 'domain hostname resolved at proxy')
-  assert.equal(proxy.requests[0]!.host, 'localhost')
-  assert.equal(proxy.requests[0]!.user, 'wa-user')
-  assert.equal(proxy.requests[0]!.pass, 'wa-password')
-  assert.equal(blocked.length, 0)
-})
-
-test('proxy failure handling: rejected CONNECT, dropped socket, bad SOCKS5 auth, and timeout never leak credentials', async t => {
+test('proxy failure handling: rejected CONNECT, dropped socket, and timeout never leak credentials', async t => {
   const certs = makeLoopbackCert()
   t.after(certs.cleanup)
   const secretUser = 'secretuser'
@@ -847,17 +572,6 @@ test('proxy failure handling: rejected CONNECT, dropped socket, bad SOCKS5 auth,
   const [err2] = (await once(ws2, 'error')) as [Error]
   assert.ok(!err2.message.includes(secretUser) && !err2.message.includes(secretPass))
 
-  const badAuthSocks = await startSocks5Proxy({ username: 'other', password: 'pw' })
-  t.after(badAuthSocks.close)
-  const tSocks = createWaProxyTransport(
-    loadProxyConfig({ WA_PROXY: `socks5://${secretUser}:${secretPass}@127.0.0.1:${badAuthSocks.port}` }),
-  )!
-  t.after(() => tSocks.destroy())
-  const ws3 = new WebSocket('wss://127.0.0.1:443/ws/chat', { agent: tSocks.agent })
-  const [err3] = (await once(ws3, 'error')) as [Error]
-  assert.match(err3.message, /SOCKS5/i)
-  assert.ok(!err3.message.includes(secretUser) && !err3.message.includes(secretPass))
-
   const hangProxy = await startHttpConnectProxy({ hang: true })
   t.after(hangProxy.close)
   const tHang = createWaProxyTransport(loadProxyConfig({ WA_PROXY: `http://127.0.0.1:${hangProxy.port}` }), {
@@ -874,74 +588,7 @@ test('proxy failure handling: rejected CONNECT, dropped socket, bad SOCKS5 auth,
   assert.equal(blocked.length, 0)
 })
 
-async function* sampleBodyChunks() {
-  yield Buffer.from('chunk-1-')
-  yield Buffer.from('chunk-2')
-}
-
-test('dispatcher prevents double-slash path authority hijack, handles pre-aborted/mid-flight abort, and streams POST bodies', async t => {
-  const plainServer = http.createServer((req, res) => {
-    const chunks: Buffer[] = []
-    req.on('data', c => chunks.push(c as Buffer))
-    req.on('end', () => {
-      if (req.url === '/slow') return // hold open for mid-flight abort
-      res.writeHead(200, { 'content-type': 'text/plain' })
-      res.end(`${req.method}|${req.url}|${Buffer.concat(chunks).toString('utf8')}`)
-    })
-  })
-  plainServer.listen(0, '127.0.0.1')
-  await once(plainServer, 'listening')
-  const plainPort = (plainServer.address() as net.AddressInfo).port
-  t.after(async () => {
-    await new Promise<void>(r => plainServer.close(() => r()))
-  })
-
-  const socks = await startSocks5Proxy()
-  t.after(socks.close)
-  const transport = createWaProxyTransport(loadProxyConfig({ WA_PROXY: `socks5://127.0.0.1:${socks.port}` }))!
-  t.after(() => transport.destroy())
-
-  // Plain http:// fetch through SOCKS5 (ProxySocksHttpAgent) + streaming POST body.
-  const postRes = await fetch(`http://127.0.0.1:${plainPort}/upload`, {
-    method: 'POST',
-    body: ReadableStream.from(sampleBodyChunks()),
-    duplex: 'half',
-    dispatcher: transport.dispatcher,
-  } as unknown as RequestInit)
-  assert.equal(postRes.status, 200)
-  assert.equal(await postRes.text(), 'POST|/upload|chunk-1-chunk-2')
-  assert.equal(socks.requests.length, 1)
-
-  // Double-slash path must stay pinned to the origin authority, never hijack to another host.
-  const dblRes = await fetch(`http://127.0.0.1:${plainPort}//example.invalid/steal`, {
-    dispatcher: transport.dispatcher,
-  } as RequestInit)
-  assert.equal(dblRes.status, 200)
-  assert.equal(await dblRes.text(), 'GET|//example.invalid/steal|')
-  assert.equal(socks.requests[1]!.host, '127.0.0.1')
-
-  // Pre-aborted signal rejects cleanly without throwing an unhandled error or opening a tunnel.
-  const before = socks.requests.length
-  await assert.rejects(
-    fetch(`http://127.0.0.1:${plainPort}/aborted`, {
-      signal: AbortSignal.abort(new Error('pre-aborted')),
-      dispatcher: transport.dispatcher,
-    } as RequestInit),
-  )
-  assert.equal(socks.requests.length, before)
-
-  // Mid-flight abort tears down the request cleanly.
-  const ac = new AbortController()
-  const slowReq = fetch(`http://127.0.0.1:${plainPort}/slow`, {
-    signal: ac.signal,
-    dispatcher: transport.dispatcher,
-  } as RequestInit)
-  setTimeout(() => ac.abort(new Error('stop-now')), 40)
-  await assert.rejects(slowReq)
-  assert.equal(blocked.length, 0)
-})
-
-test('NO_PROXY bypasses proxy end-to-end for WebSocket and fetch; destroy aborts stalled handshakes', async t => {
+test('NO_PROXY bypasses the proxy end to end for WebSocket; destroy aborts stalled handshakes', async t => {
   const certs = makeLoopbackCert()
   t.after(certs.cleanup)
 
@@ -978,10 +625,6 @@ test('NO_PROXY bypasses proxy end-to-end for WebSocket and fetch; destroy aborts
   } finally {
     ws.terminate()
   }
-  const res = await fetch(`https://127.0.0.1:${tlsPort}/direct`, {
-    dispatcher: bypassed.dispatcher,
-  } as RequestInit)
-  assert.equal(await res.text(), 'direct-origin')
   assert.equal(rejectProxy.requests.length, 0, 'NO_PROXY must bypass proxy completely')
 
   // destroy() immediately aborts a stalled handshake without waiting for the 20 s timeout.
@@ -1001,36 +644,7 @@ test('NO_PROXY bypasses proxy end-to-end for WebSocket and fetch; destroy aborts
   assert.equal(blocked.length, 0)
 })
 
-test('plain HTTP fetch through HTTPS forward proxy uses proxy SNI and avoids header duplication; oversized CONNECT fails', async t => {
-  const certs = makeLoopbackCert()
-  t.after(certs.cleanup)
-
-  const plainServer = http.createServer((req, res) => {
-    res.writeHead(200)
-    res.end(`fwd:${req.url}`)
-  })
-  plainServer.listen(0, '127.0.0.1')
-  await once(plainServer, 'listening')
-  const plainPort = (plainServer.address() as net.AddressInfo).port
-  t.after(async () => {
-    await new Promise<void>(r => plainServer.close(() => r()))
-  })
-
-  const httpsProxy = await startHttpConnectProxy({ tls: { key: certs.key, cert: certs.cert }, allowPlainHttp: true })
-  t.after(httpsProxy.close)
-  const transport = createWaProxyTransport(loadProxyConfig({ WA_PROXY: `https://127.0.0.1:${httpsProxy.port}` }), {
-    proxyTls: { ca: certs.cert },
-  })!
-  t.after(() => transport.destroy())
-
-  const res = await fetch(`http://localhost:${plainPort}/via-https-proxy`, {
-    headers: { Host: `localhost:${plainPort}` },
-    dispatcher: transport.dispatcher,
-  } as unknown as RequestInit)
-  assert.equal(res.status, 200)
-  assert.equal(await res.text(), 'fwd:/via-https-proxy')
-  assert.equal(httpsProxy.requests.length, 1)
-
+test('an oversized CONNECT response fails the tunnel', async t => {
   // Oversized single-chunk CONNECT response (>16 KiB) must be rejected.
   const hugeProxy = net.createServer(client => {
     client.once('data', () => {
@@ -1057,7 +671,7 @@ test('plain HTTP fetch through HTTPS forward proxy uses proxy SNI and avoids hea
 
 // 4. Wiring in runLive, listGroups, and MaiClient isolation
 
-test('runLive and listGroups pass proxy agent, fetchAgent, and options.dispatcher when configured and omit them when unset', async t => {
+test('runLive and listGroups pass proxy agent and fetchAgent when configured and omit them when unset', async t => {
   const certs = makeLoopbackCert()
   t.after(certs.cleanup)
 
@@ -1108,7 +722,6 @@ test('runLive and listGroups pass proxy agent, fetchAgent, and options.dispatche
   try {
     assert.ok(liveOpts[0]!.agent instanceof https.Agent)
     assert.ok(liveOpts[0]!.fetchAgent instanceof https.Agent)
-    assert.equal(typeof liveOpts[0]!.options?.dispatcher?.dispatch, 'function')
 
     // Verify the passed agent actually tunnels through the loopback proxy
     const ws = new WebSocket(`wss://127.0.0.1:${tlsPort}/ws/chat`, {
@@ -1125,7 +738,7 @@ test('runLive and listGroups pass proxy agent, fetchAgent, and options.dispatche
     await handle.stop()
   }
 
-  // runLive without proxy omits agent/fetchAgent/options
+  // runLive without proxy omits agent and fetchAgent
   const directOpts: Record<string, any>[] = []
   const directHandle = await runLive(
     loadConfig({ ...BASE, WA_AUTH_DIR: join(dir, 'auth2'), WA_STATE_DIR: join(dir, 'state2') }),
@@ -1147,10 +760,9 @@ test('runLive and listGroups pass proxy agent, fetchAgent, and options.dispatche
   )
   assert.equal(directOpts[0]!.agent, undefined)
   assert.equal(directOpts[0]!.fetchAgent, undefined)
-  assert.equal(directOpts[0]!.options, undefined)
   await directHandle.stop()
 
-  // listGroups with proxy passes agent, fetchAgent, and options.dispatcher
+  // listGroups with proxy passes agent and fetchAgent
   const groupOpts: Record<string, any>[] = []
   const sock = {
     ev: new EventEmitter(),
@@ -1178,7 +790,6 @@ test('runLive and listGroups pass proxy agent, fetchAgent, and options.dispatche
   await waitFor(() => groupOpts.length === 1)
   assert.ok(groupOpts[0]!.agent instanceof https.Agent)
   assert.ok(groupOpts[0]!.fetchAgent instanceof https.Agent)
-  assert.equal(typeof groupOpts[0]!.options?.dispatcher?.dispatch, 'function')
   const wsGroup = new WebSocket(`wss://127.0.0.1:${tlsPort}/ws/chat`, {
     agent: groupOpts[0]!.agent,
     ca: certs.cert,

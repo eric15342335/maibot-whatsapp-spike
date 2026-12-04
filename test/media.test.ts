@@ -347,13 +347,13 @@ test('readBoundedMedia enforces byte cap, timeout, and destroys a late-opened st
   assert.equal(lateIterated, false)
 })
 
-test('runLive wires proxy dispatcher into downloadMediaMessage for inbound images', async t => {
+test('runLive downloads inbound images as a stream with an abort signal', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'wa-live-media-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const authDir = join(dir, 'auth')
   const stateDir = join(dir, 'state')
-  let sockDispatcher: unknown
-  let dlDispatcher: unknown
+  let sockOpened = false
+  let dlSignal: unknown
   const maiFrames: any[] = []
   const ev = new EventEmitter()
   const handle = await runLive(
@@ -373,12 +373,12 @@ test('runLive wires proxy dispatcher into downloadMediaMessage for inbound image
       sendMaxPerMinute: 6,
       sendTimeoutMs: 5000,
       maxTextLength: 4000,
-      proxy: { httpsProxy: 'http://127.0.0.1:18080', httpProxy: 'http://127.0.0.1:18080', noProxy: [] },
+      proxy: { noProxy: [] },
     },
     {
       useMultiFileAuthState: async () => ({ state: {}, saveCreds: async () => {} }),
-      makeWASocket: opts => {
-        sockDispatcher = (opts.options as { dispatcher?: unknown } | undefined)?.dispatcher
+      makeWASocket: () => {
+        sockOpened = true
         return {
           ev,
           user: { id: BOT, lid: SELF_LID },
@@ -387,8 +387,9 @@ test('runLive wires proxy dispatcher into downloadMediaMessage for inbound image
           end: () => {},
         }
       },
-      downloadMediaMessage: async (_m, _type, opts) => {
-        dlDispatcher = (opts.options as { dispatcher?: unknown } | undefined)?.dispatcher
+      downloadMediaMessage: async (_m, type, opts) => {
+        assert.equal(type, 'stream')
+        dlSignal = (opts.options as { signal?: unknown } | undefined)?.signal
         return {
           async *[Symbol.asyncIterator]() {
             yield PNG_BYTES
@@ -410,7 +411,7 @@ test('runLive wires proxy dispatcher into downloadMediaMessage for inbound image
   )
   try {
     ev.emit('connection.update', { connection: 'open' })
-    await waitFor(() => sockDispatcher !== undefined, 'socket opened')
+    await waitFor(() => sockOpened, 'socket opened')
     ev.emit('messages.upsert', {
       type: 'notify',
       messages: [
@@ -421,8 +422,7 @@ test('runLive wires proxy dispatcher into downloadMediaMessage for inbound image
       ],
     })
     await waitFor(() => maiFrames.length === 1, 'media frame forwarded')
-    assert.ok(sockDispatcher !== undefined)
-    assert.equal(dlDispatcher, sockDispatcher, 'downloadMediaMessage must receive the same proxy dispatcher')
+    assert.ok(dlSignal instanceof AbortSignal, 'downloadMediaMessage gets the signal that enforces the timeout')
   } finally {
     await handle.stop()
   }

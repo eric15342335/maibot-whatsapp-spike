@@ -58,7 +58,7 @@ Lock files: `bun.lock` for Node, `uv.lock` for Python. In `pyproject.toml`, the 
 | `src/store.ts` | State on disk: phone number and LID pairs, group members, dedupe keys, outbound reservations |
 | `src/adapter.ts` | Inbound and outbound flow, queues, rate limits, kill switch |
 | `src/maibot.ts` | WebSocket client for the maim gateway |
-| `src/proxy.ts` | Outbound HTTP, HTTPS and SOCKS5 proxy transport for WhatsApp sockets and fetch |
+| `src/proxy.ts` | Outbound HTTP and HTTPS proxy transport for WhatsApp sockets and fetch |
 | `src/live.ts` | Baileys session: auth directory, pairing, identity and group checks, reconnects |
 | `src/groups.ts` | One-off pairing and group listing helper (`--list-groups`) |
 | `src/main.ts` | Entry point. Exits unless given `--live` or `--list-groups` and `WA_LIVE_ACK` |
@@ -76,7 +76,7 @@ Lock files: `bun.lock` for Node, `uv.lock` for Python. In `pyproject.toml`, the 
 
 The adapter reads configuration from process environment variables. Config errors name the invalid variable without printing its value.
 
-To route WhatsApp traffic through an outbound proxy (both `--live` and `--list-groups`), set `WA_PROXY` to an `http://`, `https://`, `socks5://` or `socks5h://` URL. When `WA_PROXY` is unset or empty, the adapter falls back to `HTTPS_PROXY`, `https_proxy`, `ALL_PROXY`, `all_proxy` (and `HTTP_PROXY` / `http_proxy` for plain HTTP) and honors `NO_PROXY` / `no_proxy`. Loopback connections to MaiBot (`MAIBOT_URL`) remain direct.
+To route WhatsApp traffic through an outbound proxy (both `--live` and `--list-groups`), set `WA_PROXY` to an `http://` or `https://` URL. When `WA_PROXY` is unset or empty, the adapter falls back to `HTTPS_PROXY`, `https_proxy`, `ALL_PROXY`, `all_proxy` (and `HTTP_PROXY` / `http_proxy` for plain HTTP) and honors `NO_PROXY` / `no_proxy`. Loopback connections to MaiBot (`MAIBOT_URL`) remain direct.
 
 ## Running the standalone adapter
 

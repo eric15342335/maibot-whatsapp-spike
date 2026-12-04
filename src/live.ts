@@ -191,12 +191,7 @@ export async function runLive(
           const ctx = cur?.updateMediaMessage
             ? { logger: baileysLogger(log), reuploadRequest: (m: WAMessage) => cur.updateMediaMessage!(m) }
             : undefined
-          return readBoundedMedia(
-            signal =>
-              dl(message, 'stream', { options: { ...(proxy ? { dispatcher: proxy.dispatcher } : {}), signal } }, ctx),
-            maxBytes,
-            timeoutMs,
-          )
+          return readBoundedMedia(signal => dl(message, 'stream', { options: { signal } }, ctx), maxBytes, timeoutMs)
         }
       : undefined
     const adapter: Adapter = new Adapter({
@@ -267,9 +262,7 @@ export async function runLive(
         logger: baileysLogger(log),
         markOnlineOnConnect: false,
         syncFullHistory: false,
-        ...(proxy
-          ? { agent: proxy.agent, fetchAgent: proxy.fetchAgent, options: { dispatcher: proxy.dispatcher } }
-          : {}),
+        ...(proxy ? { agent: proxy.agent, fetchAgent: proxy.fetchAgent } : {}),
         // Baileys warns when every processable history type is refused (Socket/socket.js:33-37), because the initial
         // LID to phone number mappings arrive with the INITIAL_BOOTSTRAP sync (Utils/history.js:44-49, stored at
         // Utils/process-message.js:264-268). Accept that one type. RECENT, FULL and the others stay off, so no recent

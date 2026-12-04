@@ -61,7 +61,7 @@ function int(env: NodeJS.ProcessEnv, name: string, def: number, min: number, max
   return n
 }
 
-const PROXY_SCHEMES = new Set(['http:', 'https:', 'socks5:', 'socks5h:'])
+const PROXY_SCHEMES = new Set(['http:', 'https:'])
 
 function hasControl(s: string): boolean {
   for (let i = 0; i < s.length; i++) {
@@ -71,12 +71,12 @@ function hasControl(s: string): boolean {
   return false
 }
 
-function hasControlOrSpace(s: string): boolean {
+export function hasControlOrSpace(s: string): boolean {
   return /\s/.test(s) || hasControl(s)
 }
 
 function validateProxyUrl(raw: string, name: string, errors: string[]): string | undefined {
-  const errMsg = `${name} must be a valid http, https, socks5 or socks5h proxy URL`
+  const errMsg = `${name} must be a valid http or https proxy URL`
   if (hasControlOrSpace(raw)) {
     errors.push(errMsg)
     return undefined
@@ -89,12 +89,6 @@ function validateProxyUrl(raw: string, name: string, errors: string[]): string |
     return undefined
   }
   if (!PROXY_SCHEMES.has(u.protocol) || !u.hostname) {
-    errors.push(errMsg)
-    return undefined
-  }
-  const isSocks = u.protocol === 'socks5:' || u.protocol === 'socks5h:'
-  // WHATWG non-special URL parsing preserves percent escapes in SOCKS hostnames, which net.connect cannot resolve.
-  if (isSocks && u.hostname.includes('%')) {
     errors.push(errMsg)
     return undefined
   }
@@ -119,18 +113,7 @@ function validateProxyUrl(raw: string, name: string, errors: string[]): string |
     return undefined
   }
   const hasAuth = user !== '' || pass !== ''
-  if (isSocks) {
-    if (
-      hasAuth &&
-      (Buffer.byteLength(user, 'utf8') < 1 ||
-        Buffer.byteLength(user, 'utf8') > 255 ||
-        Buffer.byteLength(pass, 'utf8') < 1 ||
-        Buffer.byteLength(pass, 'utf8') > 255)
-    ) {
-      errors.push(errMsg)
-      return undefined
-    }
-  } else if (hasAuth && (user.includes(':') || hasControl(user) || hasControl(pass))) {
+  if (hasAuth && (user.includes(':') || hasControl(user) || hasControl(pass))) {
     errors.push(errMsg)
     return undefined
   }

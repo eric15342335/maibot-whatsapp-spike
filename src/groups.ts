@@ -55,9 +55,7 @@ export async function listGroups(
         markOnlineOnConnect: false,
         syncFullHistory: false,
         shouldSyncHistoryMessage: () => false,
-        ...(proxy
-          ? { agent: proxy.agent, fetchAgent: proxy.fetchAgent, options: { dispatcher: proxy.dispatcher } }
-          : {}),
+        ...(proxy ? { agent: proxy.agent, fetchAgent: proxy.fetchAgent } : {}),
       })
       sock = s
       let paired = false

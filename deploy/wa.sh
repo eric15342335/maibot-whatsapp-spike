@@ -87,7 +87,7 @@ BOT_MAX_CONTEXT=200
 BOT_CLEAR_USERS=
 WA_PRIVATE_CHATS=1
 WA_READ_RECEIPTS=1
-# Optional outbound proxy for WhatsApp only (http://, https://, socks5:// or socks5h://).
+# Optional outbound proxy for WhatsApp only (http:// or https://).
 WA_PROXY=
 EOF
     )
