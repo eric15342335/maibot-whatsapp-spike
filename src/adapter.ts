@@ -174,6 +174,19 @@ class ChatQueues {
   }
 }
 
+/** Sets a key as the newest entry of a Map, then drops the oldest entries until at most max are left. */
+function setBounded<K, V>(m: Map<K, V>, k: K, v: V, max: number): void {
+  m.delete(k)
+  m.set(k, v)
+  while (m.size > max) m.delete(m.keys().next().value!)
+}
+
+/** The group subject, trimmed and cut to 100 characters, or undefined when it is missing or blank. */
+function subjectName(meta: GroupMeta | undefined): string | undefined {
+  const name = typeof meta?.subject === 'string' ? meta.subject.trim().slice(0, 100) : ''
+  return name || undefined
+}
+
 /** Small LRU cache with expiry. Kept in memory so quoted message bodies stay off disk. */
 class ExpiringCache<V> {
   readonly #m = new Map<string, { v: V; at: number }>()
@@ -186,9 +199,7 @@ class ExpiringCache<V> {
     this.#now = now
   }
   set(k: string, v: V): void {
-    this.#m.delete(k)
-    this.#m.set(k, { v, at: this.#now() })
-    while (this.#m.size > this.#max) this.#m.delete(this.#m.keys().next().value!)
+    setBounded(this.#m, k, { v, at: this.#now() }, this.#max)
   }
   get(k: string): V | undefined {
     const e = this.#m.get(k)
@@ -316,14 +327,9 @@ export class Adapter {
   cacheGroup(group: string, meta: GroupMeta, version?: number): void {
     if (!this.#allowsGroup(group)) return
     if (version !== undefined && version !== this.metaVersion(group)) return
-    this.#meta.delete(group)
-    this.#meta.set(group, { meta, at: this.#now() })
-    while (this.#meta.size > GROUP_CACHE_MAX) this.#meta.delete(this.#meta.keys().next().value!)
-    if (typeof meta.subject === 'string' && meta.subject.trim()) {
-      this.#names.delete(group)
-      this.#names.set(group, { name: meta.subject.trim().slice(0, 100), at: this.#now() })
-      while (this.#names.size > GROUP_CACHE_MAX) this.#names.delete(this.#names.keys().next().value!)
-    }
+    setBounded(this.#meta, group, { meta, at: this.#now() }, GROUP_CACHE_MAX)
+    const name = subjectName(meta)
+    if (name) setBounded(this.#names, group, { name, at: this.#now() }, GROUP_CACHE_MAX)
     if (this.#o.allGroups && Array.isArray(meta.participants)) {
       const { store } = this.#o
       store.resetMembers(group)
@@ -357,9 +363,7 @@ export class Adapter {
     this.#names.delete(id)
     if (this.#o.allGroups) this.sendsEnabled.delete(id)
     const nextGen = (this.#metaGen.get(id) ?? 0) + 1
-    this.#metaGen.delete(id)
-    this.#metaGen.set(id, nextGen)
-    while (this.#metaGen.size > GROUP_CACHE_MAX) this.#metaGen.delete(this.#metaGen.keys().next().value!)
+    setBounded(this.#metaGen, id, nextGen, GROUP_CACHE_MAX)
     this.#inflight.delete(id) // a fetch that started before this update must not be shared
     void this.#load(id)
   }
@@ -711,14 +715,11 @@ export class Adapter {
   async #groupName(group: string): Promise<string> {
     const cached = this.#names.get(group)
     if (cached && this.#now() - cached.at < NAME_TTL_MS) return cached.name
-    let name = group
     const version = this.metaVersion(group)
     const meta = await this.#load(group) // also caches the participants, so the next send does not fetch them
-    if (typeof meta?.subject === 'string' && meta.subject.trim()) name = meta.subject.trim().slice(0, 100)
+    const name = subjectName(meta) ?? group
     if (version === this.metaVersion(group)) {
-      this.#names.delete(group)
-      this.#names.set(group, { name, at: this.#now() })
-      while (this.#names.size > GROUP_CACHE_MAX) this.#names.delete(this.#names.keys().next().value!)
+      setBounded(this.#names, group, { name, at: this.#now() }, GROUP_CACHE_MAX)
     }
     return name
   }
