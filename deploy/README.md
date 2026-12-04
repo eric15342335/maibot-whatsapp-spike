@@ -76,7 +76,7 @@ On native Linux Docker Engine, `deploy/wa.sh` adds `deploy/compose.linux.yml` so
 If containers cannot reach WhatsApp directly:
 
 1. Set `WA_PROXY` in the secrets file, for example `WA_PROXY=http://host.docker.internal:12345`. Ensure the host proxy accepts connections from the Docker bridge.
-2. For `deploy/wa.sh build`, export `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` or `NO_PROXY` in the shell before running the command. The script forwards set proxy variable names to `docker build` and `docker compose build` without placing credentials on the command line. On a cold build (when `maibot-core:03347c9` does not exist yet), host-side `git clone` also uses the shell proxy variables, so use a proxy address reachable from both the host and build containers (for example the Docker bridge host IP) or `host.docker.internal:<port>` when rebuilding local images only.
+2. For `deploy/wa.sh build`, export `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` or `NO_PROXY` in the shell before running the command. The script forwards set proxy variable names to `docker build` and `docker compose build` without placing credentials on the command line. On a cold build (when the image of the pinned MaiBot commit, `MAIBOT_IMAGE` in `deploy/wa.sh`, does not exist yet), host-side `git clone` also uses the shell proxy variables, so use a proxy address reachable from both the host and build containers (for example the Docker bridge host IP) or `host.docker.internal:<port>` when rebuilding local images only.
 3. Run `deploy/wa.sh restart` (or `deploy/wa.sh groups` when pairing) so the adapter picks up the proxy setting. MaiBot loopback traffic stays direct.
 
 ## Embeddings (example host setup)
