@@ -9,7 +9,9 @@ BOT_CLEAR_USERS.
 """
 
 import os
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import tomlkit
 
@@ -25,13 +27,13 @@ def env(name: str, default: str) -> str:
     return os.environ.get(name) or default
 
 
-def edit(path: Path, change) -> None:
+def edit(path: Path, change: Callable[[Any], None]) -> None:
     doc = tomlkit.parse(path.read_text(encoding="utf-8"))
     change(doc)
     path.write_text(tomlkit.dumps(doc), encoding="utf-8")
 
 
-def catalog(doc) -> None:
+def catalog(doc: Any) -> None:
     provider = tomlkit.table()
     provider.update(
         {
@@ -69,7 +71,7 @@ def catalog(doc) -> None:
     doc["models"] = models
 
 
-def tasks(doc) -> None:
+def tasks(doc: Any) -> None:
     for name, (max_tokens, timeout) in TASKS.items():
         task = doc["model_task_config"][name]
         if name != "learner":  # learner falls back to the utils models when its list is empty
@@ -78,7 +80,7 @@ def tasks(doc) -> None:
         task["hard_timeout"] = timeout
 
 
-def bot(doc) -> None:
+def bot(doc: Any) -> None:
     doc["bot"]["nickname"] = env("BOT_NICKNAME", "大肥鱼")
     # Group history the planner sees. Planner latency tracks output tokens, not prompt size (see deploy/AGENTS.md).
     doc["chat"]["max_context_size"] = int(env("BOT_MAX_CONTEXT", "200"))

@@ -30,7 +30,7 @@ docker build -f Dockerfile.core -t maibot-wa-core .
 | --- | --- | --- |
 | Core gate: the adapter against MaiBot's real routing and send code | 1 min | `docker run --rm -v "$PWD:/work" -v mwa-node-modules:/work/node_modules maibot-wa-core python -m pytest -q test/core` |
 | MaiBot's own gateway tests | 1 min | `docker run --rm maibot-wa-core sh -c 'cd /opt/MaiBot && python -m pytest -q pytests/host/test_maim_gateway.py'` |
-| Python lint | 1 min | `docker run --rm -v "$PWD:/work" maibot-wa-core sh -c 'ruff check test && ruff format --check test && mypy test && pylint test && pyscn check test'` |
+| Python lint | 1 min | `docker run --rm -v "$PWD:/work" maibot-wa-core sh -c 'ruff check test deploy && ruff format --check test deploy && mypy test deploy && pylint test && pyscn check test'` |
 | Mutation testing (report in `logs/`) | 5 to 30 min | `docker run --rm -v "$PWD:/work" -v mwa-node-modules:/work/node_modules maibot-wa-test bun run mutate` |
 
 `bun run check` also runs an e2e test against the real MaiBot gateway code on loopback. Every test blocks connections to anything other than loopback (`test/guard.ts` for Node, `test/fixtures/netguard.py` for Python).

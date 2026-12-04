@@ -1,4 +1,4 @@
-# pyscn settings. The default config skips test_*.py, but all Python here is test code, so include it.
+# pyscn settings. The default config skips test_*.py, but the core gate tests are test_*.py files, so include them.
 [analysis]
 recursive = true
 include_patterns = ["**/*.py"]
