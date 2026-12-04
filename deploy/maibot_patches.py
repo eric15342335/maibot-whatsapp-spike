@@ -21,6 +21,15 @@ Patch 2, manual self-message ingestion (`bot.py`, `heartflow_message_processor.p
   move into history chronologically before the manual message, Focus-mode pending entries/waits for that chat are
   cleared, and in-flight planner requests are interrupted.
 
+Patch 3, private-network image embeddings (`openai_compat.py`): MaiBot sends image bytes to an embedding provider only
+over HTTPS, or over plain HTTP to `localhost` or a loopback IP address. The embedding server in this deployment runs on
+the Docker host at a private address (`172.17.0.1`), which the maibot container cannot reach over loopback. The patch
+allows plain HTTP to any IP address that Python's `ipaddress` module calls private: loopback, the private IPv4 ranges
+(10.0.0.0/8, 172.16.0.0/12 and 192.168.0.0/16), link-local addresses, IPv6 unique local addresses and a few reserved
+ranges. Hostnames other than `localhost`, and public addresses, still need HTTPS. This means that a provider base URL
+set in the WebUI can send images without encryption to any machine on the host's private networks or Docker bridges,
+and anyone who can watch those networks can read the images.
+
 Patch 4, typing time (`send_service.py`): MaiBot waits as if typing before each send, timed on the message's plain text,
 which includes the full text of a quoted message. A one-character reply to a long message waited many seconds. The wait
 now uses only the reply's own text.
