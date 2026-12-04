@@ -7,8 +7,11 @@ Everything goes through `deploy/wa.sh`. Run `deploy/wa.sh help` for the command 
 - Commands marked LIVE in `help` (`up`, `add-group`, `restart`, `groups`) connect to the live WhatsApp account. Run them when asked to deploy, pair, or operate the bot. Ask first only when the target group ID is ambiguous or when the request is limited to offline work. `groups` pauses a running adapter while fetching the group list and restarts it afterward.
 - Keep the secrets file, `MAIBOT_TOKEN`, and chat text from logs out of git and chat replies. `wa.sh logs maibot` hides the WebUI password; run `wa.sh webui` when asked for the login.
 - Only one WhatsApp connection may use a session at once, so do not run concurrent `groups` commands.
-- When changing settings, edit the secrets file, then run `configure` (MaiBot settings) and/or `restart` (adapter settings). `configure` rewrites everything it sets (model providers, task models, nickname, context size, chat prompts, `/clear` users, personality library), including WebUI changes to them.
-- MaiBot settings the repo owns live in `deploy/maibot_overrides.toml`: edit it, then run `wa.sh apply`. No restart needed.
+- Where a setting changes:
+  - `configure` is for first setup only. Running it again rewrites everything it sets (model providers, task models, nickname, context size, chat prompts, `/clear` users, personality library), including WebUI changes to them.
+  - After setup, change models, providers and other MaiBot settings in the MaiBot WebUI.
+  - MaiBot settings the repo owns live in `deploy/maibot_overrides.toml`: edit it, then run `wa.sh apply`. No restart needed.
+  - Adapter settings live in the secrets file: edit it, then run `wa.sh restart`.
 
 ## Common tasks
 
@@ -19,9 +22,9 @@ Everything goes through `deploy/wa.sh`. Run `deploy/wa.sh help` for the command 
 | "Something broke" | `wa.sh errors` |
 | "Add the new group" | `wa.sh groups`, then `wa.sh add-group <id>` |
 | "Stop the bot now" | `wa.sh pause` (instant), or `wa.sh stop` |
-| "Change model / nickname / reasoning" | edit `LLM_*` or `BOT_NICKNAME` in the secrets file, then `wa.sh configure` |
-| "Add or edit a personality" | edit or add `deploy/personality_<name>.toml`, then `wa.sh configure`. It joins the WebUI profile library unselected; switch in WebUI > 人格. WebUI edits to it are lost on the next `configure` |
-| "Let someone use /clear" | add their id to `BOT_CLEAR_USERS` in the secrets file, then `wa.sh configure` |
+| "Change model / nickname / reasoning" | in the MaiBot WebUI (`wa.sh webui` gives the address and password) |
+| "Add or edit a personality" | in the MaiBot WebUI > 人格. On first setup, `configure` adds each `deploy/personality_<name>.toml` to the library unselected |
+| "Let someone use /clear" | add their id to the `core.clear` command permission in the MaiBot WebUI. On first setup, `configure` reads `BOT_CLEAR_USERS` |
 | Fresh machine | `init`, edit `WA_BOT_JID`, `build`, `configure`, `groups` (enter the pairing code on the phone), `add-group`, `up` |
 
 ## Where things are
@@ -37,7 +40,23 @@ Everything goes through `deploy/wa.sh`. Run `deploy/wa.sh help` for the command 
 | MaiBot WebUI | http://127.0.0.1:18001 |
 | LLM | on the host; containers reach it at `host.docker.internal` |
 
-Secrets file keys: `WA_BOT_JID`, `WA_GROUPS` (comma-separated), `MAIBOT_URL` (set by `configure`), `MAIBOT_TOKEN`, `WA_LIVE_ACK`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_REASONING_EFFORT` (default `low`; `none` drops the parameter), `BOT_NICKNAME`, `BOT_MAX_CONTEXT` (chat history messages the planner sees, default 200), `BOT_CLEAR_USERS` (comma-separated WhatsApp ids, such as `85291234567@s.whatsapp.net`, that may send `/clear` to reset the bot's short-term context in a chat; others get 你没有权限使用此命令), `WA_SEND_MAX_PER_MIN` (sends per minute across all chats, 1 to 60, `WA_SEND_MIN_INTERVAL_MS` 500 to 600000), `WA_PRIVATE_CHATS` (`1` lets anyone DM the bot and get replies; the bot can only reply to people who messaged it first), `WA_READ_RECEIPTS` (`1` or empty, the default, marks forwarded messages read on WhatsApp so the sender sees blue ticks; `0` turns that off), `WA_PROXY` (optional `http://` or `https://` outbound proxy URL for WhatsApp only; falls back to `HTTPS_PROXY` / `ALL_PROXY` / `HTTP_PROXY` and honors `NO_PROXY`; MaiBot loopback traffic is always direct).
+Secrets file keys:
+
+| Key | Meaning |
+| --- | --- |
+| `WA_BOT_JID` | The bot's WhatsApp account, such as `85291234567@s.whatsapp.net` |
+| `WA_GROUPS` | Allowed group ids, comma-separated |
+| `MAIBOT_URL` | Set by `configure` |
+| `MAIBOT_TOKEN`, `WA_LIVE_ACK` | Set by `init` |
+| `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` | The LLM server, read by `configure` only |
+| `LLM_REASONING_EFFORT` | Read by `configure` only. Default `low`, because higher effort made the utils model hit its token limit. `none` drops the parameter |
+| `BOT_NICKNAME` | Read by `configure` only |
+| `BOT_MAX_CONTEXT` | Chat history messages the planner sees, read by `configure` only. Default 200, because planner latency follows output tokens, not prompt size |
+| `BOT_CLEAR_USERS` | WhatsApp ids, comma-separated, that may send `/clear` to reset the bot's short-term context in a chat. Others get 你没有权限使用此命令. Read by `configure` only |
+| `WA_SEND_MAX_PER_MIN`, `WA_SEND_MIN_INTERVAL_MS` | Sends per minute across all chats (1 to 60, default 6) and the gap between sends in ms (500 to 600000, default 2000) |
+| `WA_PRIVATE_CHATS` | `1` lets anyone message the bot privately. The bot can reply only to people who wrote first. Empty or `0` turns it off |
+| `WA_READ_RECEIPTS` | `1` or empty (the default) marks forwarded messages as read (blue ticks). `0` turns that off |
+| `WA_PROXY` | Optional `http://` or `https://` proxy for WhatsApp only (see "Proxy" in `docs/notes.md`) |
 
 ## Reading logs
 
@@ -57,7 +76,7 @@ Adapter log lines are JSON. Events that matter:
 | `maibot-close`, `maibot-error` | link to MaiBot dropped; the adapter reconnects |
 | `whatsapp-reconnect` | link dropped, retrying |
 | `stopping` | process exiting; `reason` says why (`logged-out` means pair again) |
-| `shutdown-drain` | normal stop (SIGTERM or SIGINT) only: queued replies had up to 30 s to go out before WhatsApp closed. `left` is how many were still queued, `waited_ms` how long the wait took. `left` above 0 means those replies were lost (they log as rejected) |
+| `shutdown-drain` | normal stop only (see "Shutdown drain" in `docs/notes.md`). `left` is how many replies were still queued and are lost (they log as rejected), and `waited_ms` is how long the drain took |
 | `whatsapp-restricted` | WhatsApp is limiting the account; sends paused |
 
 Reply latency: `latency_ms` is whole milliseconds from the MaiBot frame time (`message_info.time`, so it includes MaiBot's thinking time) to the moment WhatsApp confirmed the send. `queue_ms` is from the frame reaching the adapter to that moment, so it is the adapter's own share (chat queue, pacing, WhatsApp). Both are integers, never negative, and numbers only. On `sent-late` they reflect the late confirmation. A retry counts from the original frame. Median and p90 of the last 5000 log lines:
@@ -70,22 +89,16 @@ Use `queue_ms` in the `grep -o` to measure the adapter alone. Replies sent befor
 
 MaiBot logs are Chinese. `检测到新的@消息` means it saw a mention, `工具=wait` means it chose not to reply yet, and `Traceback` or `错误` means an error.
 
-## Tuning evidence (2026-11-13)
-
-- Across 58 measured calls (prompts 2.9k to 9.1k tokens), planner latency tracks output tokens at about 17.5 s per 1k tokens, with prompt size having minimal effect. `BOT_MAX_CONTEXT` was raised from 50 to 200 to retain more group history (50 messages covered about 11 minutes in a busy group).
-- `max_tokens` counts reasoning. At 8192, the utils task (person fact writeback) hit the limit on 9 of 47 calls. Limits in `deploy/configure_maibot.py`: replyer and learner 16384, planner and utils 32768.
-- On `max` reasoning effort, the utils model hit its token limit 12 times in live logs (2026-11-13 audit), so `LLM_REASONING_EFFORT` defaults to `low`. Secrets files created from the older template retain `max` until edited. Keep `low` unless a task requires higher reasoning.
-
 ## Known gotchas
 
 - Passing cached group metadata and accepting the initial bootstrap history sync prevents the start-up warning `DISABLING ALL SYNC BY shouldSyncHistoryMsg` in `wa.sh logs adapter`. If it reappears, inspect the history predicate in `src/live.ts`. `transaction failed, rolling back error=internal-server-error` means a Signal key write failed while sending (Baileys `addTransactionCapability`) and the send failed; it usually follows a `send-uncertain reason=send timeout` by about 10 s. Isolated occurrences reflect WhatsApp latency; bursts point to the metadata cache or network.
 - Keep `extra_hosts: host-gateway` out of `deploy/compose.yml` because Docker Desktop adds an IPv6 entry that breaks host LLM connections. On native Linux Docker Engine, `deploy/wa.sh` applies `deploy/compose.linux.yml` automatically (or via explicit `WA_LINUX_HOST_GATEWAY=1` or `0`), setting runtime `extra_hosts` on `maibot` only because `adapter` shares its network namespace and `/etc/hosts`.
-- Docker daemon proxy settings do not populate `docker build` containers. Export `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, or `NO_PROXY` in the shell (pointing at `host.docker.internal:<port>` or a host bridge IP) before running `deploy/wa.sh build`; the script forwards set variable names via `--build-arg VAR` without echoing credentials.
+- Docker daemon proxy settings do not reach `docker build` containers. To build behind a proxy, follow "Proxied Linux hosts" in `deploy/README.md`.
 - Building MaiBot from a Windows git checkout requires `core.autocrlf=false` so the entrypoint keeps LF line endings. `wa.sh build` sets this during archive.
-- The model often calls `reply` with a `msg_id` outside its context (made-up aliases like `m4jqqga`, `待定`, or `last`; 19 of 114 reply calls on 2026-11-13). `deploy/maibot_patches.py` (built by `Dockerfile.maibot`) falls back to the newest user message. Group fallback replies omit the quote because the newest message may belong to someone else; private chats keep quoting. MaiBot logs `reply 的 msg_id 不在上下文中` when fallback fires, while `未找到要回复的目标消息` occurs only when the chat has no user message. A `wa1|...` id indicates an adapter bug.
-- The send cap (`WA_SEND_MAX_PER_MIN`, default 6, set to 60 in pilot configs with `WA_SEND_MIN_INTERVAL_MS=1000`; allowed range 1 to 60) and minimum interval apply across all chats. Each chat keeps its own outbound queue so a stalled send in one chat holds back only its own FIFO order, while all sends start at least one interval apart. Rejected `rate-cap` frames are dropped without queueing or retry.
+- The model often calls `reply` with a `msg_id` outside its context (made-up aliases like `m4jqqga`, `待定`, or `last`). `deploy/maibot_patches.py` (built by `Dockerfile.maibot`) falls back to the newest user message. Group fallback replies omit the quote because the newest message may belong to someone else; private chats keep quoting. MaiBot logs `reply 的 msg_id 不在上下文中` when fallback fires, while `未找到要回复的目标消息` occurs only when the chat has no user message. A `wa1|...` id indicates an adapter bug.
+- The pilot secrets file sets `WA_SEND_MAX_PER_MIN=60` and `WA_SEND_MIN_INTERVAL_MS=1000`. The cap and the interval apply across all chats, and a `rate-cap` reject is dropped, not retried (see "Outbound queue and pacing" in `docs/notes.md`).
 - `configure` restarts MaiBot and replaces the network namespace shared with the adapter; it restarts the adapter when running. After any manual MaiBot restart, run `wa.sh restart`, or the adapter loops on `ECONNREFUSED 127.0.0.1:8001`.
 - `configure` strips MaiBot's default content-avoidance line (`请不要输出违法违规内容...`) from the chat prompts.
-- `stop` and `restart` give the adapter up to 50 s (`stop_grace_period`): up to 30 s to drain queued replies (`shutdown-drain`), then up to 10 s to finish saves and close. A second SIGTERM or SIGINT exits immediately. Fatal exits (logged out, connection replaced) skip the drain.
+- `stop` and `restart` let the adapter send its queued replies before it closes (see "Shutdown drain" in `docs/notes.md`).
 - The adapter uses `restart: "no"` so a logged-out or restricted session stays stopped until inspected.
 - Embedding setup and the 403-while-stopped case are in `deploy/README.md`.

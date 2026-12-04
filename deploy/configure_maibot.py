@@ -18,8 +18,8 @@ import tomlkit
 ROOT = Path("/MaiMBot")
 MODEL = "local-llm"
 DROP_LINE = "请不要输出违法违规内容，不要输出色情，暴力，政治相关内容，如有敏感内容，请规避。"  # noqa: RUF001
-# task name: (max output tokens, hard timeout in seconds). Reasoning counts toward max_tokens on vLLM.
-# Measured 2026-11-13: utils hit 8192 on 19% of calls (person fact writeback); output runs about 57 tokens/s.
+# task name: (max output tokens, hard timeout in seconds).
+# Reasoning counts toward max_tokens on vLLM, so the limits are high.
 TASKS = {"replyer": (16384, 600.0), "planner": (32768, 900.0), "utils": (32768, 900.0), "learner": (16384, 600.0)}
 
 

@@ -291,7 +291,7 @@ deploy/wa.sh <command>      (LIVE = connects to the live WhatsApp account)
 Setup, in order:
   init                      create secrets file (~/.maibot-wa/adapter.env) and deploy/.env
   build [maibot|adapter]    build MaiBot (pinned commit) and/or adapter images (forwards shell proxy env vars)
-  configure                 write LLM, nickname, token, bot number into MaiBot; fills MAIBOT_URL
+  configure                 first setup only: write LLM, nickname, token, bot number into MaiBot; fills MAIBOT_URL
   groups                    LIVE pair if needed (prints a code to enter on the phone), list group ids
   add-group <id>@g.us       LIVE allow a group (restarts the adapter if running)
   up                        LIVE start MaiBot and the adapter
