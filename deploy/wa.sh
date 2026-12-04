@@ -78,14 +78,15 @@ WA_GROUPS=
 MAIBOT_URL=ws://127.0.0.1:8001/maim/BOT_ID_PENDING/ws
 MAIBOT_TOKEN=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
 WA_LIVE_ACK=account-may-be-restricted
-LLM_BASE_URL=http://host.docker.internal:8000/v1
-LLM_API_KEY=x
-LLM_MODEL=deepseek-v4-flash-0731-w8a8
-LLM_REASONING_EFFORT=low
-BOT_NICKNAME=大肥鱼
-BOT_MAX_CONTEXT=200
+# Empty LLM_* and BOT_* values use the defaults in deploy/configure_maibot.py.
+LLM_BASE_URL=
+LLM_API_KEY=
+LLM_MODEL=
+LLM_REASONING_EFFORT=
+BOT_NICKNAME=
+BOT_MAX_CONTEXT=
 BOT_CLEAR_USERS=
-WA_PRIVATE_CHATS=1
+WA_PRIVATE_CHATS=
 WA_READ_RECEIPTS=1
 # Optional outbound proxy for WhatsApp only (http:// or https://).
 WA_PROXY=
