@@ -8,18 +8,11 @@ import type { WAMessage } from 'baileys'
 import { ConfigError, DEFAULT_LIMITS, loadConfig } from '../src/config.ts'
 import { Store } from '../src/store.ts'
 import { inboundFrame, inboundSegments, parseOutbound, readInbound, type OutboundPolicy } from '../src/translate.ts'
-import { A, B, BOT, HUMAN, HUMAN_LID, K, NOW, NOW_S, OTHER, frame } from './helpers.ts'
+import { A, B, BOT, HUMAN, HUMAN_LID, K, NOW, NOW_S, OTHER, baseEnv, frame } from './helpers.ts'
 
 // config
 
-const BASE = {
-  WA_BOT_JID: BOT,
-  WA_GROUPS: A,
-  MAIBOT_URL: `ws://127.0.0.1:8000/maim/${'a'.repeat(32)}/ws`,
-  MAIBOT_TOKEN: 'secret-token-1',
-  WA_AUTH_DIR: '/srv/wa/auth',
-  WA_STATE_DIR: '/srv/wa/state',
-}
+const BASE = baseEnv()
 const URL_OK = (host: string, port: number) => `ws://${host}:${port}/maim/${'a'.repeat(32)}/ws`
 
 test('config: valid env loads with defaults and a kill file under the state dir', () => {

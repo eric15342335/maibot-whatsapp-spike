@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { loadConfig } from '../src/config.ts'
 import { runLive, type LiveDeps } from '../src/live.ts'
-import { A, B, BOT, C, HUMAN, NOW, msg, setup, waitFor } from './helpers.ts'
+import { A, B, BOT, C, HUMAN, NOW, baseEnv, msg, setup, waitFor } from './helpers.ts'
 
 const meta = (subject: string, ids: string[] = [BOT, HUMAN]) => ({ subject, participants: ids.map(id => ({ id })) })
 const ticks = async (n = 20) => {
@@ -181,14 +181,9 @@ function liveSock(calls: { n: number }) {
 }
 async function startLive() {
   const dir = mkdtempSync(join(tmpdir(), 'wa-gc-'))
-  const cfg = loadConfig({
-    WA_BOT_JID: BOT,
-    WA_GROUPS: `${A},${B}`,
-    MAIBOT_URL: `ws://127.0.0.1:8001/maim/${'a'.repeat(32)}/ws`,
-    MAIBOT_TOKEN: 'synthetic-test-token',
-    WA_AUTH_DIR: join(dir, 'auth'),
-    WA_STATE_DIR: join(dir, 'state'),
-  })
+  const cfg = loadConfig(
+    baseEnv({ WA_GROUPS: `${A},${B}`, WA_AUTH_DIR: join(dir, 'auth'), WA_STATE_DIR: join(dir, 'state') }),
+  )
   const opts: Record<string, any>[] = []
   const calls = { n: 0 }
   const frames: unknown[] = []

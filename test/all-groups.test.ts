@@ -10,16 +10,24 @@ import { ConfigError, DEFAULT_LIMITS, loadConfig } from '../src/config.ts'
 import { runLive } from '../src/live.ts'
 import { Store } from '../src/store.ts'
 import { parseOutbound, type OutboundPolicy } from '../src/translate.ts'
-import { A, BOT, C, HUMAN, NOW, NOW_S, OTHER, SELF_LID, fakeMai, frame, msg, setup, waitFor } from './helpers.ts'
+import {
+  A,
+  BOT,
+  C,
+  HUMAN,
+  NOW,
+  NOW_S,
+  OTHER,
+  SELF_LID,
+  baseEnv,
+  fakeMai,
+  frame,
+  msg,
+  setup,
+  waitFor,
+} from './helpers.ts'
 
-const BASE = {
-  WA_BOT_JID: BOT,
-  WA_GROUPS: A,
-  MAIBOT_URL: `ws://127.0.0.1:8000/maim/${'a'.repeat(32)}/ws`,
-  MAIBOT_TOKEN: 'secret-token-1',
-  WA_AUTH_DIR: '/srv/wa/auth',
-  WA_STATE_DIR: '/srv/wa/state',
-}
+const BASE = baseEnv()
 
 test('config: WA_GROUPS=* enables allGroups with an empty explicit list', () => {
   const c = loadConfig({ ...BASE, WA_GROUPS: ' * ' })

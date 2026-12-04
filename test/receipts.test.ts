@@ -3,19 +3,12 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { A, B, C, HUMAN, NOW_S, OTHER, fakeWa, msg, setup } from './helpers.ts'
+import { A, B, C, HUMAN, NOW_S, OTHER, baseEnv, fakeWa, msg, setup } from './helpers.ts'
 import { ConfigError, loadConfig } from '../src/config.ts'
 
 const settle = () => new Promise(r => setImmediate(r))
 const ids = (wa: { reads: { id?: string | null }[][] }) => wa.reads.map(k => k.map(x => x.id))
-const BASE = {
-  WA_BOT_JID: '900@s.whatsapp.net',
-  WA_GROUPS: A,
-  MAIBOT_URL: `ws://127.0.0.1:8000/maim/${'a'.repeat(32)}/ws`,
-  MAIBOT_TOKEN: 'secret-token-1',
-  WA_AUTH_DIR: '/srv/wa/auth',
-  WA_STATE_DIR: '/srv/wa/state',
-}
+const BASE = baseEnv()
 
 test('a forwarded group message is marked read with its original key', async () => {
   const { wa, mai, emit } = setup()

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { A, BOT, HUMAN, HUMAN_LID, K, NOW_S, OTHER, SELF_LID, ext, msg, setup } from './helpers.ts'
+import { A, BOT, HUMAN, HUMAN_LID, K, NOW_S, OTHER, SELF_LID, baseEnv, ext, msg, setup } from './helpers.ts'
 import { Store } from '../src/store.ts'
 import { ConfigError, loadConfig } from '../src/config.ts'
 import { mkdtempSync } from 'node:fs'
@@ -17,14 +17,7 @@ const pframe = (id: string, user: string, data: unknown[]) => ({
   },
   message_segment: { type: 'seglist', data },
 })
-const BASE = {
-  WA_BOT_JID: BOT,
-  WA_GROUPS: A,
-  MAIBOT_URL: `ws://127.0.0.1:8000/maim/${'a'.repeat(32)}/ws`,
-  MAIBOT_TOKEN: 'secret-token-1',
-  WA_AUTH_DIR: '/srv/wa/auth',
-  WA_STATE_DIR: '/srv/wa/state',
-}
+const BASE = baseEnv()
 const T = [{ type: 'text', data: '你好呀' }]
 const rejects = (logs: Record<string, unknown>[]) => logs.filter(l => l.event === 'reject').map(l => l.reason)
 

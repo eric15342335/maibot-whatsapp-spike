@@ -23,7 +23,7 @@ import { MaiClient } from '../src/maibot.ts'
 import { main } from '../src/main.ts'
 import { Store } from '../src/store.ts'
 import { blocked } from './guard.ts'
-import { A, B, BOT, HUMAN, HUMAN_LID, K, NOW_S, SELF_LID, ext, frame, msg, setup, waitFor } from './helpers.ts'
+import { A, B, BOT, HUMAN, HUMAN_LID, K, NOW_S, SELF_LID, baseEnv, ext, frame, msg, setup, waitFor } from './helpers.ts'
 
 const tmp = (p: string) => mkdtempSync(join(tmpdir(), p))
 const posix = process.platform !== 'win32'
@@ -124,14 +124,7 @@ function fakeSock(user = { id: '900:3@s.whatsapp.net', lid: '999:3@lid' }, membe
   }
 }
 function liveEnv(dir: string) {
-  return {
-    WA_BOT_JID: BOT,
-    WA_GROUPS: `${A},${B}`,
-    MAIBOT_URL: `ws://127.0.0.1:8001/maim/${'a'.repeat(32)}/ws`,
-    MAIBOT_TOKEN: 'synthetic-test-token',
-    WA_AUTH_DIR: join(dir, 'auth'),
-    WA_STATE_DIR: join(dir, 'state'),
-  }
+  return baseEnv({ WA_GROUPS: `${A},${B}`, WA_AUTH_DIR: join(dir, 'auth'), WA_STATE_DIR: join(dir, 'state') })
 }
 type LiveOpts = {
   socks?: FakeSock[]

@@ -19,16 +19,9 @@ import { MaiClient } from '../src/maibot.ts'
 import { main } from '../src/main.ts'
 import { createWaProxyTransport, shouldBypassProxy, useProxyForBunFetch } from '../src/proxy.ts'
 import { blocked } from './guard.ts'
-import { A, BOT, HUMAN, waitFor } from './helpers.ts'
+import { A, BOT, HUMAN, baseEnv, waitFor } from './helpers.ts'
 
-const BASE = {
-  WA_BOT_JID: BOT,
-  WA_GROUPS: A,
-  MAIBOT_URL: `ws://127.0.0.1:8001/maim/${'a'.repeat(32)}/ws`,
-  MAIBOT_TOKEN: 'synthetic-token-1',
-  WA_AUTH_DIR: '/srv/wa/auth',
-  WA_STATE_DIR: '/srv/wa/state',
-}
+const BASE = baseEnv()
 
 function makeLoopbackCert(): { key: string; cert: string; cleanup: () => void } {
   const dir = mkdtempSync(join(tmpdir(), 'wa-tls-'))

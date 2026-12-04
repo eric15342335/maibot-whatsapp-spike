@@ -27,6 +27,17 @@ export const NOW_S = 1794560000
 export const NOW = NOW_S * 1000
 export const K = (group: string, sender: string, id: string) => `wa1|${BOT}|${group}|${sender}|${id}`
 
+/** A valid adapter environment with synthetic values. Pass overrides to change or add variables. */
+export const baseEnv = (overrides: Record<string, string> = {}) => ({
+  WA_BOT_JID: BOT,
+  WA_GROUPS: A,
+  MAIBOT_URL: `ws://127.0.0.1:8001/maim/${'a'.repeat(32)}/ws`,
+  MAIBOT_TOKEN: 'synthetic-test-token',
+  WA_AUTH_DIR: '/srv/wa/auth',
+  WA_STATE_DIR: '/srv/wa/state',
+  ...overrides,
+})
+
 type MsgOpts = {
   participant?: string
   participantAlt?: string
