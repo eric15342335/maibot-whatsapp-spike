@@ -2,6 +2,7 @@
 import http from 'node:http'
 import { WebSocket } from 'ws'
 import { redact, type Log, type MaiLink } from './adapter.ts'
+import { MAX_MEDIA_FRAME_BYTES } from './translate.ts'
 
 export type MaiClientOptions = {
   url: string
@@ -83,7 +84,7 @@ export class MaiClient implements MaiLink {
       agent: this.agent,
       headers: { authorization: this.o.token, platform: 'whatsapp' },
       handshakeTimeout: this.o.connectTimeoutMs ?? 5000,
-      maxPayload: 16 * 1024 * 1024,
+      maxPayload: MAX_MEDIA_FRAME_BYTES,
       followRedirects: false,
     })
     this.ws = ws
@@ -110,10 +111,11 @@ export class MaiClient implements MaiLink {
       log('maibot-close', { code })
       if (this.stopped) return
       if (code === 1008) {
+        // 1008: MaiBot rejected the token or bot id, so retrying will not help
         this.stopped = true
         this.o.onFatal?.('maibot-auth-rejected')
         return
-      } // 1008: MaiBot rejected the token or bot id, so retrying will not help
+      }
       const min = this.o.minBackoffMs ?? 1000,
         max = this.o.maxBackoffMs ?? 30000
       const delay = Math.min(max, min * 2 ** Math.min(this.attempt++, 10))

@@ -260,6 +260,8 @@ export class Adapter {
   }
 
   // lifecycle
+  // Only messages.upsert with type notify reaches MaiBot. Baileys delivers history through messaging-history.set
+  // and append upserts, and the adapter listens to neither for messages.
   readonly #onUpsert = (ev: unknown) => {
     this.#preScanManualTakeover(ev)
     this.#enqueue(this.#inQ, () => this.receive(ev))
@@ -269,8 +271,6 @@ export class Adapter {
   }
 
   // Baileys emits these when a group's subject, settings or members change, so the cached copy is stale.
-  // Only messages.upsert with type notify reaches MaiBot. Baileys delivers history through messaging-history.set
-  // and append upserts, and the adapter listens to neither for messages.
   readonly #onGroups = (updates: unknown) => {
     if (Array.isArray(updates)) for (const u of updates) this.#refreshGroup((u as { id?: unknown } | null)?.id)
   }

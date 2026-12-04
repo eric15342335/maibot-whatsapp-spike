@@ -8,6 +8,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.maibot
+    # The LLM server runs on the host. Docker Desktop resolves host.docker.internal to it (IPv4).
     environment:
       - TZ=${TZ:-UTC}
       - MAIBOT_LEGACY_0X_UPGRADE_CONFIRMED=1
@@ -25,7 +26,6 @@ services:
       - maibot-logs:/MaiMBot/logs
       - maibot-host:/MaiMBot/host
       - maibot-bots:/MaiMBot/bots
-    # The LLM server runs on the host. Docker Desktop resolves host.docker.internal to it (IPv4).
     stop_grace_period: 90s
     # Docker keeps at most 5 files of 10 MB per service (`docker logs`). MaiBot's own file logs live in the maibot-bots volume.
     logging:
@@ -33,10 +33,10 @@ services:
       options:
         max-size: "10m"
         max-file: "5"
-    # Memory cap (peak seen 1.61 GiB) plus 512 MiB swap. Low oom_score_adj: killed after the ai-stack services.
+    # Memory cap (peak seen 1.61 GiB) plus 512 MiB swap.
     mem_limit: 1792m
     memswap_limit: 2304m
-    oom_score_adj: 100
+    oom_score_adj: 100 # lower than the ai-stack services, so the kernel kills those first when memory runs out
     restart: unless-stopped
 
   adapter:
@@ -45,6 +45,7 @@ services:
       context: ..
       dockerfile: Dockerfile.adapter
     # Shares MaiBot's network namespace, so the gateway is on 127.0.0.1:8001 and MAIBOT_URL stays loopback.
+    # Recreate it together with maibot.
     network_mode: service:maibot
     depends_on: [maibot]
     env_file: ${WA_ENV_FILE:?set WA_ENV_FILE in deploy/.env}
@@ -58,11 +59,11 @@ services:
       options:
         max-size: "10m"
         max-file: "5"
-    # No automatic restart during the pilot: a logged-out or banned session should stay down until you look.
-    # Not measured yet (the adapter was down); generous until it is. Recreate together with maibot.
+    # The benchmark peak was 134 MB RSS on Bun (bench/RESULTS.md). A live session holds more, so the cap leaves room.
     mem_limit: 512m
     memswap_limit: 512m
     oom_score_adj: 100
+    # No automatic restart during the pilot: a logged-out or banned session should stay down until you look.
     restart: "no"
 
 volumes:
