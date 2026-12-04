@@ -1,12 +1,26 @@
 {
   "$schema": "./node_modules/@stryker-mutator/core/schema/stryker-schema.json",
-  "packageManager": "npm",
   "testRunner": "tap",
   "tap": {
-    "testFiles": ["test/inbound.test.ts", "test/outbound.test.ts", "test/lifecycle.test.ts", "test/units.test.ts"],
+    "testFiles": [
+      "test/all-groups.test.ts",
+      "test/groupcache.test.ts",
+      "test/groups.test.ts",
+      "test/inbound.test.ts",
+      "test/latesend.test.ts",
+      "test/lifecycle.test.ts",
+      "test/manual-self.test.ts",
+      "test/media.test.ts",
+      "test/outbound.test.ts",
+      "test/outqueue.test.ts",
+      "test/private.test.ts",
+      "test/proxy.test.ts",
+      "test/receipts.test.ts",
+      "test/units.test.ts"
+    ],
     "nodeArgs": ["--import", "./test/guard.ts"]
   },
-  "mutate": ["src/translate.ts", "src/store.ts", "src/adapter.ts", "src/config.ts"],
+  "mutate": ["src/**/*.ts"],
   "tsconfigFile": "stryker-no-tsconfig.json",
   "coverageAnalysis": "perTest",
   "concurrency": 4,

@@ -33,6 +33,8 @@ docker build -f Dockerfile.core -t maibot-wa-core .
 | Python lint | 1 min | `docker run --rm -v "$PWD:/work" maibot-wa-core sh -c 'ruff check test deploy && ruff format --check test deploy && mypy test deploy && pylint test && pyscn check test'` |
 | Mutation testing (report in `logs/`) | 5 to 30 min | `docker run --rm -v "$PWD:/work" -v mwa-node-modules:/work/node_modules maibot-wa-test bun run mutate` |
 
+Mutation testing runs every test file except `test/e2e.test.ts`, which needs the Python gateway fixture. `stryker.config.json` sets `tsconfigFile` to a file that does not exist, so Stryker does not read or rewrite `tsconfig.json`: Node runs the `.ts` files directly and needs no tsconfig.
+
 `bun run check` also runs an e2e test against the real MaiBot gateway code on loopback. Every test blocks connections to anything other than loopback (`test/guard.ts` for Node, `test/fixtures/netguard.py` for Python).
 
 ## Pinned versions
