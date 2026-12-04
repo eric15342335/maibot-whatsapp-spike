@@ -39,8 +39,8 @@ docker build -f Dockerfile.core -t maibot-wa-core .
 
 | Component | Version |
 | --- | --- |
-| Node | 22.23.4 (runs `.ts` files directly) |
-| bun | 1.4.4, installs only packages at least 7 days old |
+| Node | 22.23.4, runs the tests (`.ts` files directly) |
+| Bun | 1.4.4, runs the live adapter and installs only packages at least 7 days old |
 | uv | 0.13.7, `exclude-newer` set 7 days back |
 | Python | 3.12 |
 | Baileys | npm `7.0.0-rc14`, source read at `81345beb67ca3fb0eb79a2c20cd4ac24da517929` |
@@ -96,7 +96,7 @@ Because unofficial clients can trigger WhatsApp account restrictions, `main.ts` 
 5. Start the adapter:
 
    ```bash
-   node src/main.ts --live
+   bun src/main.ts --live
    ```
 
 6. On first start, `main.ts` logs a pairing code. Enter it on the phone under WhatsApp > Linked devices > Link with phone number instead.

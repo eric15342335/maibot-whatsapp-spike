@@ -1,16 +1,16 @@
-# Runtime image for the live adapter. Only production dependencies, runs as the unprivileged node user.
+# Runtime image for the live adapter. Only production dependencies, runs as the unprivileged bun user.
 FROM oven/bun:1.4.4-slim@sha256:1846adf22496bd711036aae8be147e57bdebbaea2e5264e3e0b5af1db187d9a4 AS deps
 WORKDIR /app
 COPY package.json bun.lock bunfig.toml ./
 RUN bun install --frozen-lockfile --production
 
-FROM node:22.23.4-bookworm-slim@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d
+FROM oven/bun:1.4.4-slim@sha256:1846adf22496bd711036aae8be147e57bdebbaea2e5264e3e0b5af1db187d9a4
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY package.json ./
 COPY src ./src
-# Empty mount points owned by node, so new named volumes start empty, owned by node, mode 0700.
-RUN install -d -o node -g node -m 0700 /data/auth /data/state
-USER node
+# Empty mount points owned by bun, so new named volumes start empty, owned by bun, mode 0700.
+RUN install -d -o bun -g bun -m 0700 /data/auth /data/state
+USER bun
 ENV NODE_ENV=production WA_AUTH_DIR=/data/auth WA_STATE_DIR=/data/state
-CMD ["node", "src/main.ts", "--live"]
+CMD ["bun", "src/main.ts", "--live"]

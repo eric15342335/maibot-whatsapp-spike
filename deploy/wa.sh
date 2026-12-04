@@ -208,7 +208,7 @@ cmd_groups() { # LIVE: pairs on first use, then lists group ids. Pauses the adap
     compose stop adapter >/dev/null
   fi
   local rc=0
-  compose run --rm -T adapter node src/main.ts --list-groups 2> >(grep -v '"event":"baileys"' >&2) || rc=$?
+  compose run --rm -T adapter bun src/main.ts --list-groups 2> >(grep -v '"event":"baileys"' >&2) || rc=$?
   if [[ -n $was ]]; then cmd_restart; fi
   return "$rc"
 }

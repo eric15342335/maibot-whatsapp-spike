@@ -43,8 +43,7 @@ services:
     image: maibot-wa-adapter
     build:
       context: ..
-      # Dockerfile.adapter.bun runs the same code on Bun (set WA_ADAPTER_DOCKERFILE in deploy/.env).
-      dockerfile: ${WA_ADAPTER_DOCKERFILE:-Dockerfile.adapter}
+      dockerfile: Dockerfile.adapter
     # Shares MaiBot's network namespace, so the gateway is on 127.0.0.1:8001 and MAIBOT_URL stays loopback.
     network_mode: service:maibot
     depends_on: [maibot]

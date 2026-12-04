@@ -14,7 +14,7 @@
     "knip": "knip",
     "mutate": "stryker run",
     "check": "bun run fmt:check && bun run lint && bun run typecheck && bun run knip && bun run test",
-    "start:live": "node src/main.ts --live"
+    "start:live": "bun src/main.ts --live"
   },
   "dependencies": {
     "baileys": "7.0.0",
