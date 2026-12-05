@@ -174,14 +174,14 @@ class ChatQueues {
   }
 }
 
-/** Sets a key as the newest entry of a Map, then drops the oldest entries until at most max are left. */
+/** Sets a key as the newest entry in a Map, then removes the oldest entries until at most max remain. */
 function setBounded<K, V>(m: Map<K, V>, k: K, v: V, max: number): void {
   m.delete(k)
   m.set(k, v)
   while (m.size > max) m.delete(m.keys().next().value!)
 }
 
-/** The group subject, trimmed and cut to 100 characters, or undefined when it is missing or blank. */
+/** Returns the group subject, trimmed and shortened to 100 characters, or undefined if missing or blank. */
 function subjectName(meta: GroupMeta | undefined): string | undefined {
   const name = typeof meta?.subject === 'string' ? meta.subject.trim().slice(0, 100) : ''
   return name || undefined
@@ -260,8 +260,8 @@ export class Adapter {
   }
 
   // lifecycle
-  // Only messages.upsert with type notify reaches MaiBot. Baileys delivers history through messaging-history.set
-  // and append upserts, and the adapter listens to neither for messages.
+  // Only messages.upsert events with type notify reach MaiBot. Baileys delivers history through
+  // messaging-history.set and append upserts, and the adapter ignores both for messages.
   readonly #onUpsert = (ev: unknown) => {
     this.#preScanManualTakeover(ev)
     this.#enqueue(this.#inQ, () => this.receive(ev))

@@ -8,7 +8,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.maibot
-    # The LLM server runs on the host. Docker Desktop resolves host.docker.internal to it (IPv4).
+    # The LLM server runs on the host. Docker Desktop resolves host.docker.internal to the host over IPv4.
     environment:
       - TZ=${TZ:-UTC}
       - MAIBOT_LEGACY_0X_UPGRADE_CONFIRMED=1
@@ -33,7 +33,7 @@ services:
       options:
         max-size: "10m"
         max-file: "5"
-    # Memory cap (peak seen 1.61 GiB) plus 512 MiB swap.
+    # Memory limit (peak seen 1.61 GiB) plus 512 MiB swap.
     mem_limit: 1792m
     memswap_limit: 2304m
     oom_score_adj: 100 # lower than the ai-stack services, so the kernel kills those first when memory runs out
@@ -59,11 +59,11 @@ services:
       options:
         max-size: "10m"
         max-file: "5"
-    # The live adapter used 119.8 MiB RSS on 2026-12-05 after about 2 days up, so the cap leaves room.
+    # The live adapter used 119.8 MiB RSS on 2026-12-05 after about 2 days up, so this limit leaves room.
     mem_limit: 512m
     memswap_limit: 512m
     oom_score_adj: 100
-    # No automatic restart during the pilot: a logged-out or banned session should stay down until you look.
+    # No automatic restart during the pilot: a logged-out or banned session should stay stopped until you inspect it.
     restart: "no"
 
 volumes:

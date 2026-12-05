@@ -434,7 +434,7 @@ class ProxyHttpsAgent extends https.Agent {
   }
 }
 
-/** Build WhatsApp-scoped proxy agents, or undefined when no proxy is configured. */
+/** Builds WhatsApp-scoped proxy agents, or returns undefined when no proxy is configured. */
 export function createWaProxyTransport(
   cfg: ProxyConfig,
   testOpts: ProxyTransportTestOptions = {},

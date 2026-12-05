@@ -14,7 +14,7 @@ const printPairingCode = (code: string): void => {
   process.stderr.write(`Pairing code (enter on the phone under Linked devices): ${code}\n`)
 }
 
-/** Runs a config loader. A ConfigError is logged and gives undefined, so the caller exits with code 78. */
+/** Runs a config loader. Logs any ConfigError and returns undefined so the caller exits with code 78. */
 function loadOrLog<T>(load: () => T): T | undefined {
   try {
     return load()
@@ -28,8 +28,8 @@ function loadOrLog<T>(load: () => T): T | undefined {
 }
 
 /**
- * On Node, Baileys' fetch requests (media, history sync and app-state patches) ignore the proxy agents and go
- * direct. So a configured proxy needs Bun. Returns true, after logging config-invalid, when it must be refused.
+ * On Node, Baileys' fetch requests (media, history sync, and app-state patches) ignore the proxy agents and
+ * connect directly, so a configured proxy needs Bun. Returns true after logging config-invalid if it must be refused.
  */
 function proxyNeedsBun(proxy: ProxyConfig): boolean {
   if ((!proxy.httpsProxy && !proxy.httpProxy) || process.versions.bun !== undefined) return false

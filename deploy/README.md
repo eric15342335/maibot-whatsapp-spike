@@ -47,17 +47,17 @@ Press Ctrl+C to stop following.
 
 ## Change a setting
 
-| Setting | Where it changes |
+| Setting | Where to change it |
 | --- | --- |
-| Model, provider, nickname, reasoning effort, personality and other MaiBot settings | The MaiBot WebUI (`deploy/wa.sh webui` shows the address and password) |
-| MaiBot settings the repo owns | `deploy/maibot_overrides.toml`, then `deploy/wa.sh apply` (see below) |
+| Model, provider, nickname, reasoning effort, personality, and other MaiBot settings | The MaiBot WebUI (`deploy/wa.sh webui` shows the address and password) |
+| MaiBot settings owned by the repository | `deploy/maibot_overrides.toml`, then `deploy/wa.sh apply` (see below) |
 | Adapter settings (`WA_*`) | The secrets file (its path is in `deploy/.env`), then `deploy/wa.sh restart` |
 
-`deploy/wa.sh configure` is for first setup only. Running it again rewrites every setting it sets, including model providers and profiles added in the WebUI.
+`deploy/wa.sh configure` is for first setup only. Running it again rewrites every setting it configures, including model providers and profiles added in the WebUI.
 
-## Change a MaiBot setting the repo owns
+## Change a MaiBot setting the repository owns
 
-`deploy/maibot_overrides.toml` holds the MaiBot settings this repo sets after setup: reply splitting, telemetry and the typo plugin. Edit it, then run `deploy/wa.sh apply` (`up` runs it too). MaiBot reloads the changed files without a restart. A WebUI change to one of these keys lasts until the next apply.
+`deploy/maibot_overrides.toml` holds the MaiBot settings that this repository applies after setup: reply splitting, telemetry, and the typo plugin. Edit the file, then run `deploy/wa.sh apply` (`up` runs it too). MaiBot reloads the changed files itself, so no restart is needed. A WebUI change to one of these keys lasts until the next apply.
 
 ## New machine (about 20 minutes)
 
@@ -71,41 +71,41 @@ Press Ctrl+C to stop following.
 
 ## Proxied Linux hosts
 
-On native Linux Docker Engine, `deploy/wa.sh` adds `deploy/compose.linux.yml` so that containers reach the host at `host.docker.internal` (see "Proxy" in `docs/notes.md`). Set `WA_LINUX_HOST_GATEWAY=0` or `1` in the shell or `deploy/.env` to override the detection.
+On native Linux Docker Engine, `deploy/wa.sh` adds `deploy/compose.linux.yml` so containers reach the host at `host.docker.internal` (see "Proxy" in `docs/notes.md`). Set `WA_LINUX_HOST_GATEWAY=0` or `1` in the shell or in `deploy/.env` to override this detection.
 
 If containers cannot reach WhatsApp directly:
 
-1. Set `WA_PROXY` in the secrets file, for example `WA_PROXY=http://host.docker.internal:12345`. Ensure the host proxy accepts connections from the Docker bridge.
-2. For `deploy/wa.sh build`, export `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` or `NO_PROXY` in the shell before running the command. The script forwards set proxy variable names to `docker build` and `docker compose build` without placing credentials on the command line. On a cold build (when the image of the pinned MaiBot commit, `MAIBOT_IMAGE` in `deploy/wa.sh`, does not exist yet), host-side `git clone` also uses the shell proxy variables, so use a proxy address reachable from both the host and build containers (for example the Docker bridge host IP) or `host.docker.internal:<port>` when rebuilding local images only.
-3. Run `deploy/wa.sh restart` (or `deploy/wa.sh groups` when pairing) so the adapter picks up the proxy setting. MaiBot loopback traffic stays direct.
+1. Set `WA_PROXY` in the secrets file, for example `WA_PROXY=http://host.docker.internal:12345`. Make sure the host proxy accepts connections from the Docker bridge.
+2. For `deploy/wa.sh build`, export `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, or `NO_PROXY` in the shell before running the command. The script forwards set proxy variable names to `docker build` and `docker compose build` without placing credentials on the command line. On a cold build (when the image of the pinned MaiBot commit, `MAIBOT_IMAGE` in `deploy/wa.sh`, does not exist yet), the host-side `git clone` also uses the shell proxy variables. In that case, use a proxy address reachable from both the host and build containers (for example, the Docker bridge host IP). When rebuilding only local images, you can use `host.docker.internal:<port>`.
+3. Run `deploy/wa.sh restart` (or `deploy/wa.sh groups` when pairing) so the adapter loads the proxy setting. MaiBot loopback traffic stays direct.
 
 ## Embeddings (example host setup)
 
-This is how the pilot host connects MaiBot to its own embedding server, the EmbeddingGemma 2 service from `/root/ai-stack` (`embed`), for text and images. Another host needs its own values. Set them in the MaiBot WebUI, not with `configure`: `configure` rewrites the whole model catalog.
+This example shows how the pilot host connects MaiBot to its own embedding server, the EmbeddingGemma 2 service from `/root/ai-stack` (`embed`), for text and images. Another host needs its own values. Set them in the MaiBot WebUI instead of `configure`, because `configure` rewrites the whole model catalog.
 
 | Setting | Value |
 | --- | --- |
-| Provider base URL | `http://172.17.0.1:8090/v1` (use the IP: images only go over HTTPS or to private IPs, patch 3) |
+| Provider base URL | `http://172.17.0.1:8090/v1` (use the IP address: images go only over HTTPS or to private IP addresses, patch 3) |
 | Model | `embeddinggemma-2`, 768 dimensions |
 | `image_embedding` model `extra_params.image_embedding_input` | `[{"content": [{"type": "image_url", "image_url": {"url": "{data_uri}"}}]}]` |
 | `a_memorix.embedding.dimension` | `768` |
 
-After switching models, memory vectors have to be rebuilt, and the sticker index refills itself in the background (4 stickers every `emoji.check_interval` minutes).
+After switching models, memory vectors must be rebuilt, and the sticker index refills itself in the background (4 stickers every `emoji.check_interval` minutes).
 
 ## A stopped bot is not a crash
 
 A bot stopped from the WebUI stays stopped (registry `desired_state=stopped`), and the adapter logs `maibot-error 403` every 30 s. Start the bot again from the WebUI.
 
-## Where data lives
+## Where data is stored
 
 | Item | Location |
 | --- | --- |
-| Secrets and settings | file named in `deploy/.env`, outside the repo |
+| Secrets and settings | The file named in `deploy/.env`, outside the repository |
 | WhatsApp session keys | Docker volume `maibot-wa_wa-auth` |
 | Adapter state | Docker volume `maibot-wa_wa-state` |
 | MaiBot config, data, logs | Docker volumes `maibot-wa_maibot-*` |
 | MaiBot WebUI | http://127.0.0.1:18001 (`deploy/wa.sh webui` shows the password) |
 
-`deploy/compose.yml` publishes port 18001 (the WebUI and the maim gateway) on all host interfaces on purpose. The gateway needs `MAIBOT_TOKEN`, and the WebUI needs its password.
+`deploy/compose.yml` publishes port 18001 (the WebUI and the maim gateway) on all host interfaces on purpose. The gateway requires `MAIBOT_TOKEN`, and the WebUI requires its password.
 
 The adapter uses `restart: "no"` and stops on fatal errors. If it stops, run `deploy/wa.sh errors` first.

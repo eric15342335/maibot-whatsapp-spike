@@ -281,7 +281,7 @@ test('on Bun, fetch gets the proxy through HTTPS_PROXY, HTTP_PROXY and NO_PROXY;
     NO_PROXY: 'media.local,.corp.example,10.0.0.0/8,a.test b.test',
   })
 
-  // Node: the environment stays as it was.
+  // On Node, the environment stays unchanged.
   const nodeEnv: NodeJS.ProcessEnv = { WA_PROXY: proxyUrl }
   useProxyForBunFetch(cfg, nodeEnv, false)
   assert.deepEqual(nodeEnv, { WA_PROXY: proxyUrl })
@@ -754,7 +754,7 @@ test('runLive and listGroups pass proxy agent and fetchAgent when configured and
     await handle.stop()
   }
 
-  // runLive without proxy omits agent and fetchAgent
+  // runLive without a proxy omits agent and fetchAgent.
   const directOpts: Record<string, any>[] = []
   const directHandle = await runLive(
     loadConfig({ ...BASE, WA_AUTH_DIR: join(dir, 'auth2'), WA_STATE_DIR: join(dir, 'state2') }),
@@ -778,7 +778,7 @@ test('runLive and listGroups pass proxy agent and fetchAgent when configured and
   assert.equal(directOpts[0]!.fetchAgent, undefined)
   await directHandle.stop()
 
-  // listGroups with proxy passes agent and fetchAgent
+  // listGroups with a proxy passes agent and fetchAgent.
   const groupOpts: Record<string, any>[] = []
   const sock = {
     ev: new EventEmitter(),

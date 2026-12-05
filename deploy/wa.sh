@@ -58,8 +58,8 @@ adapter_running() {
   id=$(compose ps -q --status running adapter) || die "could not check adapter status"
   [[ -n $id ]]
 }
-# The adapter's kill file, chosen as in src/config.ts: WA_KILL_FILE, or KILL in the state directory.
-# It is read from the running adapter's environment, because the secrets file may have changed since the adapter started.
+# The adapter's kill file, matching src/config.ts: WA_KILL_FILE, or KILL in the state directory.
+# This reads from the running adapter's environment because the secrets file may have changed since startup.
 kill_file() { compose exec -T adapter sh -c 'echo "${WA_KILL_FILE:-${WA_STATE_DIR:-/data/state}/KILL}"'; }
 strip() { sed -u 's/\x1b\[[0-9;]*m//g'; }
 
@@ -75,8 +75,8 @@ cmd_init() {
       umask 077
       mkdir -p "$(dirname "$f")"
       cat >"$f" <<EOF
-# Secrets for the MaiBot WhatsApp pilot. Keep outside the repo. After an edit, run deploy/wa.sh restart to apply adapter settings.
-# Only the first deploy/wa.sh configure reads the LLM_* and BOT_* values.
+# Secrets for the MaiBot WhatsApp pilot. Keep this file outside the repository.
+# Run deploy/wa.sh restart after editing adapter settings. Only the first deploy/wa.sh configure reads LLM_* and BOT_*.
 WA_BOT_JID=REPLACE_ME@s.whatsapp.net
 WA_GROUPS=
 MAIBOT_URL=ws://127.0.0.1:8001/maim/BOT_ID_PENDING/ws

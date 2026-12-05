@@ -111,7 +111,7 @@ export class MaiClient implements MaiLink {
       log('maibot-close', { code })
       if (this.stopped) return
       if (code === 1008) {
-        // 1008: MaiBot rejected the token or bot id, so retrying will not help
+        // 1008: MaiBot rejected the token or bot ID, so retrying will not help.
         this.stopped = true
         this.o.onFatal?.('maibot-auth-rejected')
         return

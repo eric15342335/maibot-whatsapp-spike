@@ -263,10 +263,10 @@ export async function runLive(
         markOnlineOnConnect: false,
         syncFullHistory: false,
         ...(proxy ? { agent: proxy.agent, fetchAgent: proxy.fetchAgent } : {}),
-        // Baileys warns when every processable history type is refused (makeSocket), because the initial
-        // LID to phone number mappings arrive with the INITIAL_BOOTSTRAP sync (read by processHistoryMessage, stored
-        // by processMessage). Accept that one type. RECENT, FULL and the others stay off, so no recent
-        // or full backlog is requested, and Baileys still goes online at once when RECENT sync is off. The bootstrap
+        // Baileys warns in makeSocket when every processable history type is refused, because the initial
+        // LID to phone number mappings arrive with the INITIAL_BOOTSTRAP sync (read by processHistoryMessage,
+        // stored by processMessage). Accept that one type. RECENT, FULL, and the others stay off, so no recent
+        // or full backlog is requested, and Baileys still goes online immediately when RECENT sync is off. The bootstrap
         // is sent only when a device is first linked, and it can carry some messages. The adapter never
         // reads messaging-history.set, and history messages never arrive as notify upserts.
         shouldSyncHistoryMessage: ({ syncType }: { syncType?: number | null }) =>

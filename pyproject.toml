@@ -33,7 +33,7 @@ dependencies = [
 [dependency-groups]
 # MaiBot requirements.txt at commit 03347c9b8f6fa2208e763da3cd4713db22af87bf (pywebview is Windows-only, left out).
 # Update together with MAIBOT_COMMIT in Dockerfile.test.
-# Then run `uv lock` inside the maibot-wa-test image, because the lock covers only Linux environments.
+# Then run `uv lock` inside the maibot-wa-test image, because the lock file covers only Linux environments.
 core = [
   "ahocorasick-rs>=1.0.3",
   "aiohttp>=3.14.3",
