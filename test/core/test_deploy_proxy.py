@@ -23,6 +23,7 @@ class WaRunOpts:
     extra_env: dict[str, str] | None = None
     dot_env: bytes | None = None
     image_exists: bool = True
+    container_env: str = ""
 
 
 def _write_exec(path: Path, content: str) -> None:
@@ -60,6 +61,10 @@ if [[ "$1" == "info" ]]; then
 fi
 if [[ "$1" == "image" && "$2" == "inspect" ]]; then
   exit {inspect_rc}
+fi
+if [[ "$*" == *" exec -T adapter sh -c "* ]]; then
+  env -i PATH="$PATH" {cfg.container_env} sh -c "${{@: -1}}"
+  exit 0
 fi
 exit 0
 """,
@@ -223,10 +228,15 @@ def test_wa_sh_init_handles_existing_dotenv_and_remove_group_handles_last_group(
 def test_wa_sh_pause_and_resume_use_the_kill_file_the_adapter_reads(tmp_path: Path) -> None:
     secrets = tmp_path / "adapter.env"
     dot_env = f"WA_LINUX_HOST_GATEWAY=0\nWA_ENV_FILE={secrets}\n".encode()
-    for env_line, path in (("WA_KILL_FILE=/data/state/STOP\n", "/data/state/STOP"), ("", "/data/state/KILL")):
-        secrets.write_text(env_line, encoding="utf-8")
+    # The secrets file was edited after the adapter started, so only the adapter's own environment is current.
+    secrets.write_text("WA_KILL_FILE=/data/state/EDITED\n", encoding="utf-8")
+    for container_env, path in (
+        ("WA_KILL_FILE=/data/state/STOP", "/data/state/STOP"),
+        ("WA_STATE_DIR=/srv/state", "/srv/state/KILL"),
+        ("", "/data/state/KILL"),
+    ):
         for command, action in (("pause", "touch"), ("resume", "rm -f")):
-            proc, calls, _ = _run_wa(tmp_path, [command], WaRunOpts(dot_env=dot_env))
+            proc, calls, _ = _run_wa(tmp_path, [command], WaRunOpts(dot_env=dot_env, container_env=container_env))
             assert proc.returncode == 0, proc.stderr
             assert any(call.endswith(f"exec -T adapter {action} {path}") for call in calls), calls
 

@@ -59,7 +59,8 @@ adapter_running() {
   [[ -n $id ]]
 }
 # The adapter's kill file, chosen as in src/config.ts: WA_KILL_FILE, or KILL in the state directory.
-kill_file() { load_env; echo "${WA_KILL_FILE:-${WA_STATE_DIR:-/data/state}/KILL}"; }
+# It is read from the running adapter's environment, because the secrets file may have changed since the adapter started.
+kill_file() { compose exec -T adapter sh -c 'echo "${WA_KILL_FILE:-${WA_STATE_DIR:-/data/state}/KILL}"'; }
 strip() { sed -u 's/\x1b\[[0-9;]*m//g'; }
 
 cmd_init() {
