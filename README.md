@@ -90,7 +90,7 @@ The adapter logs JSON to stderr. It stops if the paired account is not `WA_BOT_J
 
 ## Limitations
 
-- Each message is delivered at most once, so a crash at the wrong moment can lose one.
+- A crash at the wrong moment can lose a message. A send that times out is not retried, but a send that fails late gets one retry, which in rare cases could post the same reply twice.
 - Video, audio, documents, reactions, edits, view-once, disappearing, status, broadcast, channel and Note to Self messages are dropped.
 - In private chats the bot can reply only to people who wrote to it first.
 - Quotes of older messages, rate limits and reconnect counts reset on restart, because they live in memory.
