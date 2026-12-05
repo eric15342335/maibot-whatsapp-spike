@@ -251,6 +251,29 @@ test('main --list-groups rejects invalid proxy config with exit code 78 without 
   assert.ok(!out.includes('topsecretpass'))
 })
 
+test('on Node, main refuses a valid proxy with exit code 78, because Baileys fetch requests would skip it', async () => {
+  assert.equal(process.versions.bun, undefined, 'this test must run on Node')
+  const origWrite = process.stderr.write
+  const lines: string[] = []
+  process.stderr.write = ((s: string) => {
+    lines.push(String(s))
+    return true
+  }) as typeof process.stderr.write
+  const proxy = { WA_PROXY: 'http://alice:topsecretpass@127.0.0.1:12345' }
+  try {
+    assert.equal(await main(['--live'], { ...BASE, WA_LIVE_ACK: LIVE_ACK, ...proxy }), 78)
+    assert.equal(
+      await main(['--list-groups'], { WA_BOT_JID: BOT, WA_AUTH_DIR: '/srv/wa/auth', WA_LIVE_ACK: LIVE_ACK, ...proxy }),
+      78,
+    )
+  } finally {
+    process.stderr.write = origWrite
+  }
+  const out = lines.join('')
+  assert.equal(out.match(/"event":"config-invalid".*needs Bun/g)?.length, 2, out)
+  assert.ok(!out.includes('alice') && !out.includes('topsecretpass'), out)
+})
+
 test('on Bun, fetch gets the proxy through HTTPS_PROXY, HTTP_PROXY and NO_PROXY; Node is untouched', () => {
   const proxyUrl = 'http://alice:topsecretpass@127.0.0.1:12345'
   const cfg = loadProxyConfig({

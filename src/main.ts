@@ -1,7 +1,7 @@
 // Entry point. `--list-groups` pairs and prints group ids. `--live` runs the adapter. Both need WA_LIVE_ACK.
 import { isAbsolute, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { ConfigError, LIVE_ACK, loadConfig, loadProxyConfig, PN_JID } from './config.ts'
+import { ConfigError, LIVE_ACK, loadConfig, loadProxyConfig, PN_JID, type ProxyConfig } from './config.ts'
 import { redact, type Log } from './adapter.ts'
 import { useProxyForBunFetch } from './proxy.ts'
 
@@ -27,6 +27,16 @@ function loadOrLog<T>(load: () => T): T | undefined {
   }
 }
 
+/**
+ * On Node, Baileys' fetch requests (media, history sync and app-state patches) ignore the proxy agents and go
+ * direct. So a configured proxy needs Bun. Returns true, after logging config-invalid, when it must be refused.
+ */
+function proxyNeedsBun(proxy: ProxyConfig): boolean {
+  if ((!proxy.httpsProxy && !proxy.httpProxy) || process.versions.bun !== undefined) return false
+  log('config-invalid', { reason: 'a proxy needs Bun; on Node, Baileys fetch requests would skip it' })
+  return true
+}
+
 export async function main(argv: string[], env: NodeJS.ProcessEnv): Promise<number> {
   const listOnly = argv.includes('--list-groups')
   if (!argv.includes('--live') && !listOnly) {
@@ -47,7 +57,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv): Promise<numb
       return 78
     }
     const proxy = loadOrLog(() => loadProxyConfig(env))
-    if (!proxy) return 78
+    if (!proxy || proxyNeedsBun(proxy)) return 78
     useProxyForBunFetch(proxy, process.env)
     const { listGroups } = await import('./groups.ts')
     const baileys = await import('baileys')
@@ -63,7 +73,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv): Promise<numb
     )
   }
   const cfg = loadOrLog(() => loadConfig(env))
-  if (!cfg) return 78
+  if (!cfg || proxyNeedsBun(cfg.proxy)) return 78
   useProxyForBunFetch(cfg.proxy, process.env)
   if (env.WA_LIVE_ACK !== LIVE_ACK) {
     log('refused', { reason: `set WA_LIVE_ACK=${LIVE_ACK} after operator approval and informed group consent` })
