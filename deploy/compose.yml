@@ -59,7 +59,7 @@ services:
       options:
         max-size: "10m"
         max-file: "5"
-    # The benchmark peak was 134 MB RSS on Bun (bench/RESULTS.md). A live session holds more, so the cap leaves room.
+    # The live adapter used 119.8 MiB RSS on 2026-12-05 after about 2 days up, so the cap leaves room.
     mem_limit: 512m
     memswap_limit: 512m
     oom_score_adj: 100
