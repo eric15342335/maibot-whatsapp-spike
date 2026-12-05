@@ -74,7 +74,8 @@ cmd_init() {
       umask 077
       mkdir -p "$(dirname "$f")"
       cat >"$f" <<EOF
-# Secrets for the MaiBot WhatsApp pilot. Keep outside the repo. Edit, then run: deploy/wa.sh configure
+# Secrets for the MaiBot WhatsApp pilot. Keep outside the repo. After an edit, run deploy/wa.sh restart to apply adapter settings.
+# Only the first deploy/wa.sh configure reads the LLM_* and BOT_* values.
 WA_BOT_JID=REPLACE_ME@s.whatsapp.net
 WA_GROUPS=
 MAIBOT_URL=ws://127.0.0.1:8001/maim/BOT_ID_PENDING/ws
