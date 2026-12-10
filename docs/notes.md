@@ -69,7 +69,7 @@ Without a cache, Baileys fetches a group's metadata before every group send. `re
 - `Adapter` keeps one metadata cache (`cacheGroup`, `cachedGroupMetadata`) for allowed groups only, up to 500 groups, with a 30-minute expiry. The group-name lookup and the membership check at connection time populate the cache, so each group is fetched once. `live.ts` passes `cachedGroupMetadata` to `makeWASocket`.
 - `groups.update` and `group-participants.update` delete the entry and fetch it again in the background. `chats.update` with a new disappearing-message timer does the same. A failed fetch leaves the entry empty, and Baileys then fetches the metadata on its own. On a cache miss, concurrent sends share one fetch. Detaching the socket clears the cache and marks in-flight fetches as stale.
 - `shouldSyncHistoryMessage` accepts only `INITIAL_BOOTSTRAP`. WhatsApp sends the initial LID to phone-number mappings in that sync. Baileys reads them in `processHistoryMessage` and stores them in `processMessage`. When every history type is refused, `makeSocket` logs `DISABLING ALL SYNC BY shouldSyncHistoryMsg` at startup, so accepting this one type also removes that warning. RECENT stays off, so no backlog is downloaded and the connection goes online immediately. `syncFullHistory` stays false.
-- History messages leave Baileys only through `messaging-history.set`, which the adapter does not listen to. `messages.upsert` events with type `append` are ignored because `Adapter.receive` handles only `notify`; each such upsert logs one `drop reason=not-notify` line with a `count` of its messages that are not `fromMe`. The bot's own sends come back as `fromMe` append upserts and log nothing.
+- History messages leave Baileys only through `messaging-history.set`, which the adapter does not listen to. `messages.upsert` events with type `append` are ignored because `Adapter.receive` handles only `notify`; each such upsert logs one `drop reason=not-notify` line with a `count`, unless the count is zero. Messages WhatsApp delivers while the adapter is offline, including other people's messages and the owner's own replies, also arrive as `append` and are counted. The echoes of the adapter's own sends are not counted: a `fromMe` message is left out only when `store.isOwnActual` finds its id, so an upsert holding only such echoes logs nothing.
 
 ## Quotes of unknown messages
 
@@ -77,7 +77,7 @@ When a message quotes another message that the adapter never handled, the adapte
 
 ## Manual owner messages
 
-Baileys unwraps `deviceSentMessage` for messages that the owner sends from another device and emits them as `messages.upsert` with type `notify`. The adapter's own `sendMessage` calls emit `append` instead. In live mode, the adapter generates each outgoing message ID with `generateMessageIDV2` and saves it on the reservation before sending, so a `notify` echo of its own send is ignored through `store.isOwnActual`.
+Baileys unwraps `deviceSentMessage` for messages that the owner sends from another device and emits them as `messages.upsert` with type `notify` when they arrive live. A message delivered while the adapter was offline arrives as `append` and is not forwarded. The adapter's own `sendMessage` calls emit `append` instead. In live mode, the adapter generates each outgoing message ID with `generateMessageIDV2` and saves it on the reservation before sending, so a `notify` echo of its own send is ignored through `store.isOwnActual`.
 
 A manual message in an allowed group or private chat (excluding Note to Self):
 
