@@ -91,7 +91,10 @@ The adapter logs JSON to standard error (stderr). It stops if the paired account
 ## Limitations
 
 - A crash at the wrong moment can lose a message. A send that times out is not retried. A send that fails late gets one retry, which in rare cases could post the same reply twice.
-- Video, audio, documents, reactions, edits, view-once, disappearing, status, broadcast, channel, and Note to Self messages are dropped.
+- Every message type MaiBot has a segment for is forwarded, including disappearing and view-once messages: text, images, stickers, voice and audio (as `voice`), and video and documents (as `file`). Reactions, edits, deletions, locations, contacts and polls have no MaiBot segment and are dropped. So are status, channel and Note to Self messages.
+- A message received through someone's broadcast list is treated as a private message from its sender (it needs `WA_PRIVATE_CHATS=1`), and the reply goes to the sender's private chat, never to the list. Broadcasts the owner sends are not forwarded.
+- A video, document or other file over 2 MiB, a voice note over 16 MiB, an image or sticker over 8 MiB, or an attachment that fails to download reaches MaiBot as a `file` segment with its name, size and type but no bytes, plus its caption.
+- MaiBot keeps a forwarded file's base64 in memory and in its message database until the chat history is cleared, so files make MaiBot's database grow.
 - In private chats, the bot can reply only to people who wrote to it first.
 - Quotes of older messages, rate limits, and reconnect counts reset on restart because they are stored only in memory.
 - A sender known only by LID can appear as two users once their phone number appears.
