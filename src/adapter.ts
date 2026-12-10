@@ -452,7 +452,9 @@ export class Adapter {
     if (!Array.isArray(ev?.messages)) return
     if (ev.type !== 'notify') {
       // History and the bot's own sends arrive as append upserts. They are not new messages, so they are not forwarded.
-      if (ev.messages.length) this.#log('drop', { reason: 'not-notify', count: ev.messages.length })
+      // The bot's own sends are echoes, not dropped messages, so only the others are counted.
+      const count = ev.messages.filter(m => (m as WAMessage | null)?.key?.fromMe !== true).length
+      if (count) this.#log('drop', { reason: 'not-notify', count })
       return
     }
     // Keys of the messages MaiBot's link accepted. One receipt call covers the whole upsert, sent after the batch is handled.

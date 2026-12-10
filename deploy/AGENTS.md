@@ -92,7 +92,7 @@ Every inbound message that does not reach MaiBot logs one `drop` line. A group d
 | `group-not-allowed` | Group not in `WA_GROUPS` |
 | `not-a-user`, `foreign-from-me`, `bad-id` | Malformed sender, a `fromMe` message from another number, or a bad message ID |
 | `duplicate`, `own-echo` | Already forwarded, or the echo of the bot's own reply |
-| `kill-switch`, `maibot-down`, `maibot-write-failed`, `queue-full`, `not-notify` | Traffic paused; MaiBot link down; the write to MaiBot failed (`message`); inbound queue full; history or own-send upserts (`count`) |
+| `kill-switch`, `maibot-down`, `maibot-write-failed`, `queue-full`, `not-notify` | Traffic paused; MaiBot link down; the write to MaiBot failed (`message`); inbound queue full; history upserts (`count`; the bot's own send echoes are not counted) |
 | `media-too-large`, `media-unsupported`, `media-download-failed`, `media-invalid` | With `kept=metadata`: the message was still forwarded, but the attachment went as name, size and type only. Limits: files 2 MiB, voice 16 MiB, images and stickers 8 MiB. `category` and `status` explain a failed download |
 
 Reply latency: `latency_ms` is the time in whole milliseconds from the MaiBot frame time (`message_info.time`, so it includes MaiBot's thinking time) to the moment WhatsApp confirmed the send. `queue_ms` is the time from the frame reaching the adapter to that moment, so it measures only the adapter's share (chat queue, pacing, and WhatsApp). Both values are non-negative integers (numbers only). On `sent-late`, they reflect the late confirmation. A retry counts from the original frame. To get the median and 90th percentile (p90) of the last 5000 log lines:
