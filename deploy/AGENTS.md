@@ -67,7 +67,7 @@ Adapter log lines are JSON. Main events:
 | `whatsapp-open` | Connected; `groups` lists the allowlisted groups the bot is in |
 | `inbound` / `sent` | Message sent to MaiBot / reply posted. `sent` and `sent-late` also carry `latency_ms` and `queue_ms` (see below) |
 | `receipt-failed` | Marking messages as read failed (`reason`, `count`). The messages were still forwarded, and no IDs are logged |
-| `drop`, `reject` | Message ignored or reply refused; `reason` gives the cause |
+| `drop`, `reject` | Message ignored or reply refused; `reason` gives the cause (inbound reasons below) |
 | `send-uncertain` | WhatsApp did not confirm a send. `reason=send timeout` may still resolve into `sent-late` or `send-failed-late`; other reasons are final and never retried |
 | `sent-late` | A send that had timed out was confirmed later; the real ID is recorded and it is not retried |
 | `send-failed-late` | A send that had timed out failed later, so it was not posted; `reason` is the error. One retry follows if allowed |
@@ -78,6 +78,22 @@ Adapter log lines are JSON. Main events:
 | `stopping` | Process is exiting; `reason` gives the cause (`logged-out` means you must pair again) |
 | `shutdown-drain` | Normal stop only (see "Shutdown drain" in `docs/notes.md`). `left` is how many replies were still queued and lost (they log as rejected), and `waited_ms` is how long the drain took |
 | `whatsapp-restricted` | WhatsApp is limiting the account; sends are paused |
+
+Every inbound message that does not reach MaiBot logs one `drop` line. A group drop carries `group`; a private one carries `chat=private` and no ID. No text, captions or file names are logged.
+
+| `reason` | Cause |
+| --- | --- |
+| `unsupported` | MaiBot has no segment for it. `type` names the WhatsApp type, such as `reactionMessage`, `protocolMessage` (edit or delete), `editedMessage`, `locationMessage` or `mixed` |
+| `stale`, `bad-time` | Older than `WA_MAX_AGE_SEC` (for example, a backlog after a reconnect), or a timestamp in the future |
+| `empty` | Text that is only whitespace |
+| `status`, `channel`, `other-chat` | Status post, channel, or an unknown kind of chat. Received broadcast-list messages are private chats, not drops |
+| `own-broadcast` | A broadcast the owner sent to their own list; it has no single peer to reply to |
+| `private-off`, `note-to-self`, `self-lid-unknown` | Private chats are off; a Note to Self message; a `fromMe` LID chat before the bot's own LID is known |
+| `group-not-allowed` | Group not in `WA_GROUPS` |
+| `not-a-user`, `foreign-from-me`, `bad-id` | Malformed sender, a `fromMe` message from another number, or a bad message ID |
+| `duplicate`, `own-echo` | Already forwarded, or the echo of the bot's own reply |
+| `kill-switch`, `maibot-down`, `maibot-write-failed`, `queue-full`, `not-notify` | Traffic paused; MaiBot link down; the write to MaiBot failed (`message`); inbound queue full; history or own-send upserts (`count`) |
+| `media-too-large`, `media-unsupported`, `media-download-failed`, `media-invalid` | With `kept=metadata`: the message was still forwarded, but the attachment went as name, size and type only. Limits: files 2 MiB, voice 16 MiB, images and stickers 8 MiB. `category` and `status` explain a failed download |
 
 Reply latency: `latency_ms` is the time in whole milliseconds from the MaiBot frame time (`message_info.time`, so it includes MaiBot's thinking time) to the moment WhatsApp confirmed the send. `queue_ms` is the time from the frame reaching the adapter to that moment, so it measures only the adapter's share (chat queue, pacing, and WhatsApp). Both values are non-negative integers (numbers only). On `sent-late`, they reflect the late confirmation. A retry counts from the original frame. To get the median and 90th percentile (p90) of the last 5000 log lines:
 
