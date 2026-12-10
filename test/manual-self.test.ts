@@ -101,7 +101,7 @@ test('an echo of an in-flight or confirmed bot-sent message is ignored without t
   const entered = new Promise<void>(r => {
     sendEntered = r
   })
-  const { a, mai, wa, out } = setup({ nextMessageId: () => 'PREALLOC1' })
+  const { a, mai, wa, out, logs } = setup({ nextMessageId: () => 'PREALLOC1' })
   const realSend = wa.sendMessage
   let first = true
   wa.sendMessage = async (g, content, opts) => {
@@ -122,6 +122,7 @@ test('an echo of an in-flight or confirmed bot-sent message is ignored without t
   resolveSend(undefined)
   await a.idle()
   assert.equal(mai.frames.length, 0, 'in-flight bot echo must not re-enter MaiBot')
+  assert.ok(logs.some(l => l.event === 'drop' && l.reason === 'own-echo' && l.group === A))
   // Next reply in the same chat is NOT falsely suppressed by human-takeover.
   await out(frame('mai-2', A, T('下一句')))
   assert.equal(wa.sends.length, 1)
@@ -256,7 +257,7 @@ test('manual takeover in chat B takes effect immediately even while chat A has a
   }
 })
 
-test('manual fromMe image suppresses stale replies immediately and still notifies MaiBot if download fails', async () => {
+test('manual fromMe image suppresses stale replies immediately and still sends MaiBot its metadata and caption if download fails', async () => {
   let rejectDl!: (e: Error) => void
   let dlEntered!: () => void
   const entered = new Promise<void>(r => {
@@ -298,5 +299,8 @@ test('manual fromMe image suppresses stale replies immediately and still notifie
   }
   assert.equal(mai.frames.length, 1)
   assert.equal(mai.frames[0].message_info.additional_config.wa_manual_self, true)
-  assert.deepEqual(mai.frames[0].message_segment.data, [{ type: 'text', data: '[图片] 看这张图' }])
+  assert.deepEqual(mai.frames[0].message_segment.data, [
+    { type: 'file', data: { name: 'image', mime_type: 'image/png' } },
+    { type: 'text', data: '看这张图' },
+  ])
 })

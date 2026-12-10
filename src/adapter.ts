@@ -12,6 +12,7 @@ import {
   detectImageMime,
   inboundFrame,
   inboundSegments,
+  inboundType,
   isUserJid,
   messageKey,
   normJid,
@@ -19,6 +20,8 @@ import {
   readInbound,
   isStale,
   type ImageMime,
+  type InboundMedia,
+  type Segment,
   type SendPlan,
 } from './translate.ts'
 
@@ -30,6 +33,8 @@ const NAME_TTL_MS = 600_000
 const METADATA_TIMEOUT_MS = 5000
 const META_TTL_MS = 1_800_000
 const MEDIA_DOWNLOAD_TIMEOUT_MS = 15_000
+// Voice notes can be 16 MiB, so voice and files get longer than images.
+const FILE_DOWNLOAD_TIMEOUT_MS = 60_000
 const MANUAL_TRACK_MAX = 5000
 const GROUP_CACHE_MAX = 500
 // How long after a send timeout the adapter still watches the send promise for a late result.
@@ -82,7 +87,7 @@ export type AdapterOptions = Limits & {
   privateChats?: boolean
   /** Send WhatsApp read receipts for messages forwarded to MaiBot. On unless set to false. */
   readReceipts?: boolean
-  /** Download inbound WhatsApp images and stickers. When omitted, inbound media messages are dropped. */
+  /** Download inbound WhatsApp attachments. When omitted, MaiBot gets each attachment's name, size and type only. */
   downloadMedia?: MediaDownloader
   /** Pre-allocate outgoing WhatsApp stanza IDs before sending so in-flight echoes are recognized immediately. */
   nextMessageId?: () => string
@@ -264,7 +269,8 @@ export class Adapter {
   // messaging-history.set and append upserts, and the adapter ignores both for messages.
   readonly #onUpsert = (ev: unknown) => {
     this.#preScanManualTakeover(ev)
-    this.#enqueue(this.#inQ, () => this.receive(ev))
+    const arrived = this.#now() // ages are judged at arrival, so slow downloads ahead in the queue cannot age a message out
+    this.#enqueue(this.#inQ, () => this.receive(ev, arrived))
   }
   readonly #onLid = (m: { lid?: unknown; pn?: unknown }) => {
     if (this.#o.store.link(normJid(m?.lid), normJid(m?.pn))) this.#o.store.save()
@@ -440,9 +446,14 @@ export class Adapter {
   }
 
   // inbound
-  async receive(event: unknown): Promise<void> {
+  async receive(event: unknown, arrived: number = this.#now()): Promise<void> {
     const ev = event as { type?: unknown; messages?: unknown } | null
-    if (ev?.type !== 'notify' || !Array.isArray(ev.messages)) return
+    if (!Array.isArray(ev?.messages)) return
+    if (ev.type !== 'notify') {
+      // History and the bot's own sends arrive as append upserts. They are not new messages, so they are not forwarded.
+      if (ev.messages.length) this.#log('drop', { reason: 'not-notify', count: ev.messages.length })
+      return
+    }
     // Keys of the messages MaiBot's link accepted. One receipt call covers the whole upsert, sent after the batch is handled.
     const wa = this.#wa // a receipt goes only to the socket that received the batch
     const forwarded: WAMessageKey[] = []
@@ -450,7 +461,7 @@ export class Adapter {
       try {
         // Messages are handled in order, one at a time.
         // oxlint-disable-next-line no-await-in-loop
-        const key = await this.#receiveOne(m)
+        const key = await this.#receiveOne(m, arrived)
         if (key) forwarded.push(key)
       } catch (e) {
         this.#log('error', { message: errMessage(e) })
@@ -499,8 +510,8 @@ export class Adapter {
       if (!k || typeof k.id !== 'string' || !STANZA_ID.test(k.id)) continue
       const cls = this.#classifyInbound(k, false)
       if (!cls || !cls.isManualSelf) continue
-      const content = readInbound(m, this.#o.maxTextLength, this.#o.maxAgeSec, this.#now() / 1000)
-      if (!content.ok && content.reason !== 'media-too-large') continue
+      const content = readInbound(m, this.#o.maxAgeSec, this.#now() / 1000)
+      if (!content.ok) continue
       const chat = cls.isGroup ? cls.chatJid : store.canonical(cls.rawPeer)
       const id = this.#key(chat, this.#o.account, k.id)
       if (store.isOwnActual(chat, id) || store.seen(id)) continue
@@ -513,18 +524,23 @@ export class Adapter {
     mutate: boolean,
   ): { isGroup: boolean; chatJid: string; isManualSelf: boolean; rawPeer: string; altPeer: string } | undefined {
     const kind = chatKind(k.remoteJid)
+    const chatJid = k.remoteJid as string
+    const isGroup = kind === 'group'
+    // Only the receiving pass logs, so a message never logs twice.
+    const drop = (reason: string) => {
+      if (mutate) this.#dropIn(reason, kind === 'other' ? undefined : { isGroup, chatJid })
+      return undefined
+    }
     if (kind === 'other') {
       if (mutate) this.dropped.otherChat++
-      return undefined
+      return drop('other-chat')
     }
     if (kind === 'private' && !this.#o.privateChats) {
       if (mutate) this.dropped.private++
-      return undefined
+      return drop('private-off')
     }
-    const chatJid = k.remoteJid as string
-    if (kind === 'group' && !this.#allowsGroup(chatJid)) return undefined
+    if (isGroup && !this.#allowsGroup(chatJid)) return drop('group-not-allowed')
     const { store } = this.#o
-    const isGroup = kind === 'group'
 
     if (isGroup) {
       const rawPart = normJid(k.participant)
@@ -535,22 +551,22 @@ export class Adapter {
           const mappedPn = PN_JID.test(rawPart)
             ? rawPart
             : (store.pairOf(rawPart) ?? (PN_JID.test(altPart) ? altPart : undefined))
-          if (mappedPn && mappedPn !== this.#o.account) return undefined
+          if (mappedPn && mappedPn !== this.#o.account) return drop('foreign-from-me')
         }
         return { isGroup: true, chatJid, isManualSelf: true, rawPeer: '', altPeer: '' }
       }
-      if (!isUserJid(rawPart)) return undefined
+      if (!isUserJid(rawPart)) return drop('not-a-user')
       if (store.isSelf(rawPart)) return { isGroup: true, chatJid, isManualSelf: true, rawPeer: '', altPeer: '' }
       return { isGroup: true, chatJid, isManualSelf: false, rawPeer: rawPart, altPeer: altPart }
     }
 
     const normRemote = normJid(chatJid)
-    if (!isUserJid(normRemote)) return undefined
+    if (!isUserJid(normRemote)) return drop('not-a-user')
     // Never forward Note-to-Self DMs.
-    if (store.isSelf(normRemote)) return undefined
+    if (store.isSelf(normRemote)) return drop('note-to-self')
     if (k.fromMe) {
       // Hold ambiguous fromMe LID DMs until our own LID is known, so a Note-to-Self LID DM can never leak.
-      if (LID_JID.test(normRemote) && !store.hasSelfLid()) return undefined
+      if (LID_JID.test(normRemote) && !store.hasSelfLid()) return drop('self-lid-unknown')
       // On fromMe DMs, Baileys may put sender_pn (self) into remoteJidAlt; do not link it to the peer.
       return { isGroup: false, chatJid, isManualSelf: true, rawPeer: normRemote, altPeer: '' }
     }
@@ -560,28 +576,19 @@ export class Adapter {
   }
 
   /** Returns the message key when a non-self frame reached MaiBot's link, so the caller can mark it read. */
-  async #receiveOne(m: WAMessage): Promise<WAMessageKey | undefined> {
-    if (this.#killed()) return
+  async #receiveOne(m: WAMessage, arrived: number): Promise<WAMessageKey | undefined> {
+    if (this.#killed()) return void this.#dropIn('kill-switch', undefined)
     const k = m?.key
-    if (!k || typeof k.id !== 'string' || !STANZA_ID.test(k.id)) return
+    if (!k || typeof k.id !== 'string' || !STANZA_ID.test(k.id)) return void this.#dropIn('bad-id', undefined)
     const cls = this.#classifyInbound(k, true)
     if (!cls) return
     const { store } = this.#o
     const { isGroup, chatJid, isManualSelf, rawPeer, altPeer } = cls
 
-    const content = readInbound(m, this.#o.maxTextLength, this.#o.maxAgeSec, this.#now() / 1000)
-    let fallbackManualText: string | undefined
+    const content = readInbound(m, this.#o.maxAgeSec, arrived / 1000)
     if (!content.ok) {
-      if (content.reason === 'stale') {
-        this.dropped.stale++
-        return
-      }
-      if (content.reason === 'media-too-large') {
-        this.dropped.media++
-        this.#log('drop', { reason: 'media-too-large' })
-        if (!isManualSelf) return
-        fallbackManualText = manualMediaFallbackText(m)
-      } else return
+      if (content.reason === 'stale') this.dropped.stale++
+      return void this.#dropIn(content.reason, cls, content.reason === 'unsupported' ? { type: inboundType(m) } : {})
     }
 
     // A private chat is keyed by the peer's canonical id, so a PN and a LID for the same person share one chat.
@@ -592,33 +599,22 @@ export class Adapter {
         : store.canonical(rawPeer)
     const chat = isGroup ? chatJid : store.canonical(rawPeer)
     const id = this.#key(chat, sender, k.id)
-    if (isManualSelf && store.isOwnActual(chat, id)) return
-    if (store.seen(id)) return
+    if (isManualSelf && store.isOwnActual(chat, id)) return void this.#dropIn('own-echo', cls)
+    if (store.seen(id)) return void this.#dropIn('duplicate', cls)
 
     // Suppress stale in-flight or queued bot replies immediately when the account owner manually sends a message.
     if (isManualSelf) this.#noteManual(chat)
 
-    let media: { type: 'image' | 'emoji'; base64: string } | undefined
-    if (content.ok && content.value.kind !== 'text') {
-      const downloaded = await this.#downloadInboundMedia(m, content.value.kind)
-      if (this.#killed()) return
-      if (downloaded) media = downloaded
-      else if (isManualSelf) fallbackManualText = manualMediaFallbackText(m)
-      else return
-    }
+    // An attachment that cannot be downloaded still reaches MaiBot as a file segment with its name, size and type.
+    const attached = content.value.media
+      ? await this.#inboundMedia(m, content.value.media, content.value.fileLength)
+      : undefined
+    const media = attached?.segment
+    if (this.#killed()) return void this.#dropIn('kill-switch', cls)
 
     const rawChats = isGroup ? [chatJid] : [rawPeer, ...(isUserJid(altPeer) ? [altPeer] : [])]
-    const segments = content.ok
-      ? inboundSegments(
-          this.#o.account,
-          chat,
-          fallbackManualText !== undefined ? { ...content.value, text: fallbackManualText } : content.value,
-          store,
-          rawChats,
-          media,
-        )
-      : [{ type: 'text' as const, data: fallbackManualText! }]
-    if (!segments.length) return
+    const segments = inboundSegments(this.#o.account, chat, content.value, store, rawChats, media)
+    if (!segments.length) return void this.#dropIn('empty', cls)
 
     // Save the dedupe key before forwarding. After a crash MaiBot may miss this message, but it will not get it twice and reply twice.
     if (!isGroup && !isManualSelf) store.noteDm(chat, rawPeer)
@@ -628,64 +624,92 @@ export class Adapter {
     let group: { id: string; name: string } | undefined
     if (isGroup) {
       group = { id: chatJid, name: await this.#groupName(chatJid) }
-      if (this.#killed()) return // the metadata lookup can take seconds; the operator may have pulled the switch meanwhile
+      // The metadata lookup can take seconds; the operator may have pulled the switch meanwhile.
+      if (this.#killed()) return void this.#dropIn('kill-switch', cls)
     }
     if (!this.#o.mai.connected) {
       this.dropped.maiDown++
-      this.#log('drop', { reason: 'maibot-down' })
-      return
+      return void this.#dropIn('maibot-down', cls)
     }
-    const time = content.ok ? content.value.time : Math.floor(this.#now() / 1000)
-    await this.#o.mai.send(
-      inboundFrame({
-        account: this.#o.account,
-        id,
-        time,
-        ...(group ? { group } : {}),
-        sender,
-        nickname: m.pushName,
-        segments,
-        ...(isManualSelf ? { manualSelf: true, ...(!isGroup ? { peer: chat } : {}) } : {}),
-      }),
-    )
+    const time = content.value.time
+    try {
+      await this.#o.mai.send(
+        inboundFrame({
+          account: this.#o.account,
+          id,
+          time,
+          ...(group ? { group } : {}),
+          sender,
+          nickname: m.pushName,
+          segments,
+          ...(isManualSelf ? { manualSelf: true, ...(!isGroup ? { peer: chat } : {}) } : {}),
+        }),
+      )
+    } catch (e) {
+      // MaiBot may not have it, so no receipt. The dedupe key is already saved, so a redelivery is not forwarded twice.
+      return void this.#dropIn('maibot-write-failed', cls, { message: errMessage(e) })
+    }
+    // An attachment sent without its bytes is logged once MaiBot has the rest of the message.
+    if (attached?.skipped) {
+      this.dropped.media++
+      this.#dropIn(attached.skipped.reason, cls, { kept: 'metadata', ...attached.skipped.extra })
+    }
     // Private chats are logged without the person's id.
     this.#log('inbound', {
       ...(isGroup ? { group: chatJid } : { chat: 'private' }),
       segments: segments.length,
-      ...(media ? { media: media.type } : {}),
+      ...(media ? { media: media.type === 'file' && !media.data.base64 ? 'file-meta' : media.type } : {}),
       ...(isManualSelf ? { manual: true } : {}),
     })
     return isManualSelf ? undefined : k
   }
 
-  async #downloadInboundMedia(
+  /** Log an inbound message the adapter does not forward, or forwards without its attachment. Private chats are logged without the person's id. */
+  #dropIn(
+    reason: string,
+    where: { isGroup: boolean; chatJid: string } | undefined,
+    extra: Record<string, string | number> = {},
+  ): void {
+    this.#log('drop', {
+      reason,
+      ...(where ? (where.isGroup ? { group: where.chatJid } : { chat: 'private' }) : {}),
+      ...extra,
+    })
+  }
+
+  /**
+   * The attachment's segment: its bytes when they download and fit, otherwise its name, size and type only. `skipped`
+   * says why the bytes were left out; the caller logs it once the message reaches MaiBot.
+   */
+  async #inboundMedia(
     m: WAMessage,
-    kind: 'image' | 'emoji',
-  ): Promise<{ type: 'image' | 'emoji'; base64: string } | undefined> {
-    if (!this.#o.downloadMedia) {
-      this.dropped.media++
-      this.#log('drop', { reason: 'media-unsupported' })
-      return undefined
-    }
+    media: InboundMedia,
+    declared: number | undefined,
+  ): Promise<{ segment: Segment; skipped?: { reason: string; extra: Record<string, string | number> } }> {
+    const meta = (size: number | undefined, reason: string, extra: Record<string, string | number> = {}) => ({
+      segment: {
+        type: 'file' as const,
+        data: { name: media.name, ...(size !== undefined ? { size: String(size) } : {}), mime_type: media.mime },
+      },
+      skipped: { reason, extra },
+    })
+    if (media.tooLarge) return meta(declared, 'media-too-large')
+    if (!this.#o.downloadMedia) return meta(declared, 'media-unsupported')
+    const image = media.kind === 'image' || media.kind === 'emoji'
     let buf: Buffer
     try {
-      buf = await this.#o.downloadMedia(m, MAX_IMAGE_BYTES, MEDIA_DOWNLOAD_TIMEOUT_MS)
+      buf = await this.#o.downloadMedia(m, media.maxBytes, image ? MEDIA_DOWNLOAD_TIMEOUT_MS : FILE_DOWNLOAD_TIMEOUT_MS)
     } catch (e) {
-      this.dropped.media++
-      this.#log('drop', { reason: 'media-download-failed', ...classifyMediaError(e) })
-      return undefined
+      return meta(declared, 'media-download-failed', classifyMediaError(e))
     }
-    if (!buf.length || buf.length > MAX_IMAGE_BYTES) {
-      this.dropped.media++
-      this.#log('drop', { reason: 'media-too-large' })
-      return undefined
-    }
-    if (!detectImageMime(buf)) {
-      this.dropped.media++
-      this.#log('drop', { reason: 'media-invalid' })
-      return undefined
-    }
-    return { type: kind, base64: buf.toString('base64') }
+    if (buf.length > media.maxBytes) return meta(buf.length, 'media-too-large')
+    if (!buf.length || (image && !detectImageMime(buf))) return meta(declared, 'media-invalid')
+    const base64 = buf.toString('base64')
+    if (media.kind === 'file')
+      return {
+        segment: { type: 'file', data: { name: media.name, size: String(buf.length), mime_type: media.mime, base64 } },
+      }
+    return { segment: { type: media.kind, data: base64 } }
   }
 
   #noteManual(chat: string): void {
@@ -1017,15 +1041,6 @@ function chatQueueTarget(raw: unknown): { key: string; chat: string } {
     // not a routable frame
   }
   return { key: '', chat: '' }
-}
-
-function manualMediaFallbackText(m: WAMessage): string {
-  const img = m.message?.imageMessage
-  if (img) {
-    const caption = typeof img.caption === 'string' ? img.caption.trim() : ''
-    return caption ? `[图片] ${caption}` : '[图片]'
-  }
-  return '[表情包]'
 }
 
 function classifyMediaError(e: unknown): { category: string; status?: number } {

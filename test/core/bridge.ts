@@ -1,5 +1,5 @@
 // Line-oriented bridge used by the Python core-integration test: real Adapter, fake WhatsApp socket.
-// stdin:  {"op":"inbound"} | {"op":"dm"} | {"op":"deliver","frame":{...}}   stdout: one JSON result per line.
+// stdin:  {"op":"inbound"} | {"op":"dm"} | {"op":"attachments"} | {"op":"deliver","frame":{...}}   stdout: one JSON result per line.
 import { createInterface } from 'node:readline'
 import { Adapter } from '../../src/adapter.ts'
 import { DEFAULT_LIMITS } from '../../src/config.ts'
@@ -23,7 +23,10 @@ import {
 const store = new Store(null, BOT, { selfLid: SELF_LID })
 const wa = fakeWa()
 const mai = fakeMai()
-let nextDownload = PNG_BYTES
+let nextDownload: Buffer = PNG_BYTES
+const OGG_BYTES = Buffer.from('OggS voice-note')
+const MP4_BYTES = Buffer.from('ftypmp42 video')
+const PDF_BYTES = Buffer.from('%PDF-1.7 document')
 const adapter = new Adapter({
   ...DEFAULT_LIMITS,
   sendMinIntervalMs: 0,
@@ -81,6 +84,37 @@ for await (const line of createInterface({ input: process.stdin })) {
       type: 'notify',
       messages: [msg('stk1', A, '', { ts: now(), message: { stickerMessage: { mimetype: 'image/webp' } } })],
     })
+  } else if (req.op === 'attachments') {
+    // Shapes Baileys 7 delivers in a group with disappearing messages on, plus view-once, voice, video and documents.
+    const timer = { expiration: 604800 }
+    const sends: [Buffer, object][] = [
+      [PNG_BYTES, { extendedTextMessage: { text: 'bot test', contextInfo: timer } }],
+      [
+        PNG_BYTES,
+        {
+          viewOnceMessageV2: {
+            message: { imageMessage: { mimetype: 'image/png', viewOnce: true, contextInfo: timer } },
+          },
+        },
+      ],
+      [OGG_BYTES, { audioMessage: { mimetype: 'audio/ogg; codecs=opus', ptt: true, contextInfo: timer } }],
+      [MP4_BYTES, { videoMessage: { mimetype: 'video/mp4', caption: '看片', contextInfo: timer } }],
+      [
+        PDF_BYTES,
+        {
+          documentWithCaptionMessage: {
+            message: { documentMessage: { mimetype: 'application/pdf', fileName: '报告.pdf', caption: '请看' } },
+          },
+        },
+      ],
+      [MP4_BYTES, { videoMessage: { mimetype: 'video/mp4', caption: '太大', fileLength: 17 * 1024 * 1024 } }],
+    ]
+    for (const [i, [bytes, message]] of sends.entries()) {
+      nextDownload = bytes
+      wa.ev.emit('messages.upsert', { type: 'notify', messages: [msg(`att${i}`, A, '', { ts: now(), message })] })
+      // oxlint-disable-next-line no-await-in-loop
+      await adapter.idle()
+    }
   } else if (req.op === 'manual_self') {
     wa.ev.emit('messages.upsert', {
       type: 'notify',

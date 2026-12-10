@@ -9,12 +9,25 @@ const MAI_ID = /^[\w.:|@-]{1,256}$/
 export const MAX_IMAGE_BYTES = 8 * 1024 * 1024
 const MAX_TEXT_FRAME_BYTES = 65536
 export const MAX_MEDIA_FRAME_BYTES = 16 * 1024 * 1024
+/** Largest voice note the adapter downloads. Its base64 frame stays far below MaiBot's 100 MiB websocket limit. */
+export const MAX_VOICE_BYTES = 16 * 1024 * 1024
+/**
+ * Largest file (video, document, other attachment) sent with its bytes. MaiBot keeps a file's base64 in memory for up
+ * to 200 messages per chat and in its database, so bigger files go as name, size and type only.
+ */
+export const MAX_FILE_BYTES = 2 * 1024 * 1024
 const MAX_BASE64_LEN = Math.ceil((MAX_IMAGE_BYTES * 4) / 3) + 4
 const MAX_SEGMENTS = 32
 const AUX_KEYS = new Set(['messageContextInfo', 'senderKeyDistributionMessage'])
-const TEXT_KEYS = new Set(['conversation', 'extendedTextMessage', ...AUX_KEYS])
-const IMAGE_KEYS = new Set(['imageMessage', ...AUX_KEYS])
-const STICKER_KEYS = new Set(['stickerMessage', ...AUX_KEYS])
+const WRAPPER_KEYS = new Set([
+  'ephemeralMessage',
+  'viewOnceMessage',
+  'viewOnceMessageV2',
+  'viewOnceMessageV2Extension',
+  'documentWithCaptionMessage',
+  'lottieStickerMessage',
+])
+const MIME_RE = /^[a-z0-9][\w.+-]{0,63}\/[\w.+-]{1,63}$/
 const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif'])
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/
 const FUTURE_SKEW_SEC = 300
@@ -25,7 +38,9 @@ export type Result<T, R extends string = string> = { ok: true; value: T } | { ok
 const ok = <T>(value: T): { ok: true; value: T } => ({ ok: true, value })
 const fail = <R extends string>(reason: R): { ok: false; reason: R } => ({ ok: false, reason })
 
-export type Segment = { type: 'text' | 'at' | 'reply' | 'image' | 'emoji'; data: string }
+export type Segment =
+  | { type: 'text' | 'at' | 'reply' | 'image' | 'emoji' | 'voice'; data: string }
+  | { type: 'file'; data: FilePayload }
 
 /** Lookups the translator needs. Store implements it. */
 export interface Directory {
@@ -110,21 +125,27 @@ function decodeBase64Image(raw: unknown): Result<{ data: Buffer; mimetype: Image
 }
 
 // inbound
+/** What MaiBot receives for an attachment: its file segment payload (FileComponent.from_payload). */
+type FilePayload = { name: string; size?: string; mime_type: string; base64?: string }
+export type InboundMedia = {
+  /** image and emoji become MaiBot image and emoji segments, voice a voice segment, file a file segment. */
+  kind: 'image' | 'emoji' | 'voice' | 'file'
+  name: string
+  mime: string
+  /** Largest download the adapter attempts for this kind. */
+  maxBytes: number
+  /** True when the declared size is already over maxBytes, so the adapter sends the metadata without downloading. */
+  tooLarge: boolean
+}
 export type InboundContent = {
-  kind: 'text' | 'image' | 'emoji'
+  kind: 'text' | 'media'
   text: string
   time: number
   context: proto.IContextInfo | null | undefined
   fileLength?: number
+  media?: InboundMedia
 }
-export type InboundReject =
-  | 'unsupported'
-  | 'disappearing'
-  | 'empty'
-  | 'too-long'
-  | 'media-too-large'
-  | 'bad-time'
-  | 'stale'
+export type InboundReject = 'unsupported' | 'empty' | 'bad-time' | 'stale'
 
 function checkTimestamp(m: WAMessage, maxAgeSec: number, nowSec: number): Result<number, 'bad-time' | 'stale'> {
   const time = toNumber(m.messageTimestamp)
@@ -133,82 +154,123 @@ function checkTimestamp(m: WAMessage, maxAgeSec: number, nowSec: number): Result
   return ok(time)
 }
 
-function readDeclaredLength(raw: unknown): Result<number | undefined, 'media-too-large'> {
-  if (raw == null) return ok(undefined)
+function readDeclaredLength(raw: unknown): number | undefined {
+  if (raw == null) return undefined
   const n = toNumber(raw)
-  if (!Number.isFinite(n) || n < 0) return ok(undefined)
-  if (n > MAX_IMAGE_BYTES) return fail('media-too-large')
-  return ok(n)
+  return Number.isFinite(n) && n >= 0 ? n : undefined
 }
 
-/** Accept recent text, images (with optional caption) and non-Lottie stickers. View-once, disappearing, edited, video, audio, document and reaction messages are rejected. */
-export function readInbound(
-  m: WAMessage,
-  maxTextLength: number,
-  maxAgeSec: number,
-  nowSec: number,
-): Result<InboundContent, InboundReject> {
-  if ((m?.key as { isViewOnce?: boolean } | null | undefined)?.isViewOnce) return fail('unsupported')
-  const body = m?.message
-  if (!body || typeof body !== 'object') return fail('unsupported')
-  const keys = Object.keys(body).filter(k => (body as Record<string, unknown>)[k] != null)
-  if (!keys.length) return fail('unsupported')
+const presentKeys = (body: object): string[] =>
+  Object.keys(body).filter(k => (body as Record<string, unknown>)[k] != null && !AUX_KEYS.has(k))
 
-  if (keys.every(k => TEXT_KEYS.has(k)) && (body.conversation != null || body.extendedTextMessage != null)) {
+/**
+ * Remove the wrappers WhatsApp puts around disappearing, view-once, captioned document and animated sticker messages.
+ * Edits and group status posts stay wrapped, so they remain unsupported.
+ */
+function unwrapMessage(body: proto.IMessage | null | undefined): proto.IMessage | null | undefined {
+  for (let i = 0; i < 5 && body && typeof body === 'object'; i++) {
+    const keys = presentKeys(body)
+    if (keys.length !== 1 || !WRAPPER_KEYS.has(keys[0]!)) break
+    body = (body as Record<string, { message?: proto.IMessage | null } | null>)[keys[0]!]?.message
+  }
+  return body
+}
+
+/** The WhatsApp message type, for drop logs: a proto field name such as locationMessage, or mixed or none. */
+export function inboundType(m: WAMessage): string {
+  const body = unwrapMessage(m?.message)
+  const keys = body && typeof body === 'object' ? presentKeys(body) : []
+  if (keys.length > 1) return 'mixed'
+  return keys.length && /^[A-Za-z]{1,64}$/.test(keys[0]!) ? keys[0]! : 'none'
+}
+
+const normMime = (raw: unknown): string => {
+  const mime = typeof raw === 'string' ? raw.split(';')[0]!.trim().toLowerCase() : ''
+  return MIME_RE.test(mime) ? mime : ''
+}
+// Control characters, bidirectional overrides and path separators are removed, so the name is safe to show and store.
+const hiddenChar = (c: string): boolean => {
+  const cp = c.codePointAt(0)!
+  return (
+    cp < 0x20 ||
+    cp === 0x7f ||
+    (cp >= 0x200e && cp <= 0x200f) ||
+    (cp >= 0x202a && cp <= 0x202e) ||
+    (cp >= 0x2066 && cp <= 0x2069)
+  )
+}
+const fileName = (raw: unknown, fallback: string): string => {
+  const chars = typeof raw === 'string' ? Array.from(raw) : []
+  const name = chars
+    .filter(c => !hiddenChar(c) && c !== '/' && c !== '\\')
+    .join('')
+    .trim()
+  return name ? Array.from(name).slice(0, 255).join('') : fallback
+}
+
+type MediaMessage = {
+  mimetype?: string | null
+  fileLength?: unknown
+  caption?: string | null
+  contextInfo?: proto.IContextInfo | null
+}
+
+/**
+ * Accept recent text and every attachment MaiBot has a segment for: images, stickers, voice and audio, video,
+ * documents. Disappearing and view-once messages count as ordinary ones. Reactions, edits, deletions, locations,
+ * contacts and polls have no MaiBot segment and are rejected as unsupported.
+ */
+export function readInbound(m: WAMessage, maxAgeSec: number, nowSec: number): Result<InboundContent, InboundReject> {
+  const body = unwrapMessage(m?.message)
+  if (!body || typeof body !== 'object') return fail('unsupported')
+  const keys = presentKeys(body)
+  if (keys.length !== 1) return fail('unsupported')
+  const type = keys[0]!
+
+  if (type === 'conversation' || type === 'extendedTextMessage') {
     const ext = body.extendedTextMessage
     const text = body.conversation ?? ext?.text
-    const context = ext?.contextInfo
-    if (context?.expiration) return fail('disappearing')
     if (typeof text !== 'string' || !text.trim()) return fail('empty')
-    if (text.length > maxTextLength) return fail('too-long')
     const ts = checkTimestamp(m, maxAgeSec, nowSec)
     if (!ts.ok) return ts
-    return ok({ kind: 'text', text, time: ts.value, context })
+    return ok({ kind: 'text', text, time: ts.value, context: ext?.contextInfo })
   }
 
-  if (keys.every(k => IMAGE_KEYS.has(k)) && body.imageMessage != null) {
-    const img = body.imageMessage
-    if (img.viewOnce) return fail('unsupported')
-    const context = img.contextInfo
-    if (context?.expiration) return fail('disappearing')
-    const mime = typeof img.mimetype === 'string' ? img.mimetype.split(';')[0]!.trim().toLowerCase() : ''
-    if (mime && !ALLOWED_IMAGE_MIMES.has(mime)) return fail('unsupported')
-    const len = readDeclaredLength(img.fileLength)
-    if (!len.ok) return len
-    const caption = typeof img.caption === 'string' ? img.caption : ''
-    if (caption.length > maxTextLength) return fail('too-long')
-    const ts = checkTimestamp(m, maxAgeSec, nowSec)
-    if (!ts.ok) return ts
-    return ok({
-      kind: 'image',
-      text: caption,
-      time: ts.value,
-      context,
-      ...(len.value !== undefined ? { fileLength: len.value } : {}),
-    })
-  }
+  let media: Omit<InboundMedia, 'tooLarge'>
+  const msg = (body as Record<string, MediaMessage | null | undefined>)[type]
+  if (!msg || typeof msg !== 'object') return fail('unsupported')
+  const mime = normMime(msg.mimetype)
+  if (type === 'imageMessage') {
+    media =
+      ALLOWED_IMAGE_MIMES.has(mime) || !mime
+        ? { kind: 'image', name: 'image', mime: mime || 'image/jpeg', maxBytes: MAX_IMAGE_BYTES }
+        : { kind: 'file', name: 'image', mime, maxBytes: MAX_FILE_BYTES }
+  } else if (type === 'stickerMessage') {
+    media =
+      !body.stickerMessage!.isLottie && (ALLOWED_IMAGE_MIMES.has(mime) || !mime)
+        ? { kind: 'emoji', name: 'sticker', mime: mime || 'image/webp', maxBytes: MAX_IMAGE_BYTES }
+        : { kind: 'file', name: 'sticker', mime: mime || 'application/octet-stream', maxBytes: MAX_FILE_BYTES }
+  } else if (type === 'audioMessage') {
+    media = { kind: 'voice', name: 'voice', mime: mime || 'audio/ogg', maxBytes: MAX_VOICE_BYTES }
+  } else if (type === 'videoMessage' || type === 'ptvMessage') {
+    media = { kind: 'file', name: 'video', mime: mime || 'video/mp4', maxBytes: MAX_FILE_BYTES }
+  } else if (type === 'documentMessage') {
+    const name = fileName(body.documentMessage!.fileName, 'document')
+    media = { kind: 'file', name, mime: mime || 'application/octet-stream', maxBytes: MAX_FILE_BYTES }
+  } else return fail('unsupported')
 
-  if (keys.every(k => STICKER_KEYS.has(k)) && body.stickerMessage != null) {
-    const sticker = body.stickerMessage
-    if (sticker.isLottie) return fail('unsupported')
-    const context = sticker.contextInfo
-    if (context?.expiration) return fail('disappearing')
-    const mime = typeof sticker.mimetype === 'string' ? sticker.mimetype.split(';')[0]!.trim().toLowerCase() : ''
-    if (mime && !ALLOWED_IMAGE_MIMES.has(mime)) return fail('unsupported')
-    const len = readDeclaredLength(sticker.fileLength)
-    if (!len.ok) return len
-    const ts = checkTimestamp(m, maxAgeSec, nowSec)
-    if (!ts.ok) return ts
-    return ok({
-      kind: 'emoji',
-      text: '',
-      time: ts.value,
-      context,
-      ...(len.value !== undefined ? { fileLength: len.value } : {}),
-    })
-  }
-
-  return fail('unsupported')
+  const len = readDeclaredLength(msg.fileLength)
+  const caption = typeof msg.caption === 'string' ? msg.caption : ''
+  const ts = checkTimestamp(m, maxAgeSec, nowSec)
+  if (!ts.ok) return ts
+  return ok({
+    kind: 'media',
+    text: caption,
+    time: ts.value,
+    context: msg.contextInfo,
+    ...(len !== undefined ? { fileLength: len } : {}),
+    media: { ...media, tooLarge: len !== undefined && len > media.maxBytes },
+  })
 }
 
 const QUOTE_CAP = 200
@@ -217,14 +279,15 @@ const QUOTE_CAP = 200
  * MaiBot's own rendering of a reply whose author it cannot verify. Used when the quoted message is not one this adapter
  * knows, so MaiBot still sees what was quoted. The author is never named: the adapter keeps no names for quoted people.
  */
-function quotedPrefix(q: proto.IMessage | null | undefined): string {
-  if (
-    q?.imageMessage?.viewOnce ||
-    q?.imageMessage?.contextInfo?.expiration ||
-    q?.extendedTextMessage?.contextInfo?.expiration
-  )
-    return ''
-  const raw = q?.conversation ?? q?.extendedTextMessage?.text ?? q?.imageMessage?.caption
+function quotedPrefix(quoted: proto.IMessage | null | undefined): string {
+  const q = unwrapMessage(quoted)
+  const raw =
+    q?.conversation ??
+    q?.extendedTextMessage?.text ??
+    q?.imageMessage?.caption ??
+    q?.videoMessage?.caption ??
+    q?.ptvMessage?.caption ??
+    q?.documentMessage?.caption
   if (typeof raw !== 'string' || !raw.trim()) return ''
   const chars = Array.from(raw.trim())
   const body = chars.length > QUOTE_CAP ? `${chars.slice(0, QUOTE_CAP).join('')}…` : chars.join('')
@@ -242,7 +305,7 @@ export function inboundSegments(
   c: Pick<InboundContent, 'text' | 'time' | 'context'>,
   dir: Directory,
   rawChats: readonly string[] = [chat],
-  media?: { type: 'image' | 'emoji'; base64: string },
+  media?: Segment,
 ): Segment[] {
   const segs: Segment[] = []
   const ctx = c.context
@@ -266,7 +329,7 @@ export function inboundSegments(
     if (isUserJid(j)) ats.set(`@${jidDecode(j)!.user}`, dir.canonical(j))
   }
   // A standalone mention token becomes its at segment in the same place, so the model reads names in sentence order.
-  const body: Segment[] = []
+  const body: { type: 'text' | 'at'; data: string }[] = []
   for (const part of c.text.split(/(?<!\S)(@\d+)/)) {
     const id = ats.get(part)
     if (!id) {
@@ -280,7 +343,7 @@ export function inboundSegments(
   if (text.trim()) body.push({ type: 'text', data: text.trim() })
   const placed = new Set(body.filter(b => b.type === 'at').map(b => b.data))
   for (const id of new Set(ats.values())) if (!placed.has(id)) segs.push({ type: 'at', data: id })
-  if (media) segs.push({ type: media.type, data: media.base64 })
+  if (media) segs.push(media)
   segs.push(...body)
   return segs
 }

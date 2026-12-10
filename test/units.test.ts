@@ -7,7 +7,14 @@ import { join } from 'node:path'
 import type { WAMessage } from 'baileys'
 import { ConfigError, DEFAULT_LIMITS, loadConfig } from '../src/config.ts'
 import { Store } from '../src/store.ts'
-import { inboundFrame, inboundSegments, parseOutbound, readInbound, type OutboundPolicy } from '../src/translate.ts'
+import {
+  inboundFrame,
+  inboundSegments,
+  inboundType,
+  parseOutbound,
+  readInbound,
+  type OutboundPolicy,
+} from '../src/translate.ts'
 import { A, B, BOT, HUMAN, HUMAN_LID, K, NOW, NOW_S, OTHER, baseEnv, frame } from './helpers.ts'
 
 // config
@@ -190,41 +197,161 @@ const LIMIT = 50
 const wa = (message: unknown, ts: unknown = NOW_S) =>
   ({ key: {}, message, messageTimestamp: ts }) as unknown as WAMessage
 const reason = (r: { ok: boolean; reason?: string }) => (r.ok ? 'ok' : r.reason)
+const MIB = 1024 * 1024
 
-test('readInbound: accepts text, images and stickers inside size and time limits', () => {
+test('readInbound: accepts text and every attachment MaiBot has a segment for; rejects only what it has none for', () => {
   const long = { toNumber: () => NOW_S }
   const cases: [WAMessage, string][] = [
     [wa(null), 'unsupported'],
     [wa('text'), 'unsupported'],
     [wa({}), 'unsupported'],
-    [wa({ videoMessage: {} }), 'unsupported'],
+    [wa({ videoMessage: {} }), 'ok'],
+    [wa({ ptvMessage: {} }), 'ok'],
+    [wa({ audioMessage: { ptt: true } }), 'ok'],
+    [wa({ documentMessage: { fileName: 'a.pdf' } }), 'ok'],
     [wa({ imageMessage: { mimetype: 'image/png' } }), 'ok'],
-    [wa({ imageMessage: { mimetype: 'image/svg+xml' } }), 'unsupported'],
-    [wa({ imageMessage: { viewOnce: true } }), 'unsupported'],
-    [wa({ imageMessage: { fileLength: 8 * 1024 * 1024 + 1 } }), 'media-too-large'],
-    [wa({ imageMessage: { caption: 'x'.repeat(LIMIT + 1) } }), 'too-long'],
-    [wa({ imageMessage: { contextInfo: { expiration: 86400 } } }), 'disappearing'],
+    [wa({ imageMessage: { mimetype: 'image/svg+xml' } }), 'ok'],
+    [wa({ imageMessage: { viewOnce: true } }), 'ok'],
+    [wa({ imageMessage: { fileLength: 8 * MIB + 1 } }), 'ok'],
+    [wa({ imageMessage: { caption: 'x'.repeat(5000) } }), 'ok'],
+    [wa({ imageMessage: { contextInfo: { expiration: 86400 } } }), 'ok'],
     [wa({ stickerMessage: { mimetype: 'image/webp' } }), 'ok'],
-    [wa({ stickerMessage: { isLottie: true } }), 'unsupported'],
+    [wa({ stickerMessage: { isLottie: true } }), 'ok'],
     [wa({ conversation: 'hi', imageMessage: {} }), 'unsupported'],
     [wa({ conversation: 'hi', imageMessage: null }), 'ok'],
     [wa({ conversation: 'hi', messageContextInfo: {}, senderKeyDistributionMessage: {} }), 'ok'],
-    [wa({ extendedTextMessage: { text: 'hi', contextInfo: { expiration: 86400 } } }), 'disappearing'],
+    [wa({ extendedTextMessage: { text: 'hi', contextInfo: { expiration: 86400 } } }), 'ok'],
+    [wa({ ephemeralMessage: { message: { conversation: 'hi' } } }), 'ok'],
+    [wa({ viewOnceMessage: { message: { conversation: 'hi' } } }), 'ok'],
+    [wa({ viewOnceMessageV2: { message: { imageMessage: { viewOnce: true } } } }), 'ok'],
+    [wa({ viewOnceMessageV2Extension: { message: { audioMessage: { viewOnce: true } } } }), 'ok'],
+    [wa({ documentWithCaptionMessage: { message: { documentMessage: { caption: 'c' } } } }), 'ok'],
+    [wa({ ephemeralMessage: { message: null } }), 'unsupported'],
+    [wa({ editedMessage: { message: { conversation: 'hi' } } }), 'unsupported'],
+    [wa({ protocolMessage: { type: 14 } }), 'unsupported'],
+    [wa({ reactionMessage: { text: '👍' } }), 'unsupported'],
+    [wa({ locationMessage: { degreesLatitude: 1 } }), 'unsupported'],
+    [wa({ contactMessage: { vcard: 'x' } }), 'unsupported'],
+    [wa({ pollCreationMessageV3: { name: 'p' } }), 'unsupported'],
     [wa({ extendedTextMessage: { text: 'hi' } }), 'ok'],
     [wa({ conversation: '   ' }), 'empty'],
-    [wa({ conversation: 'x'.repeat(LIMIT) }), 'ok'],
-    [wa({ conversation: 'x'.repeat(LIMIT + 1) }), 'too-long'],
+    [wa({ conversation: 'x'.repeat(100_000) }), 'ok'],
     [wa({ conversation: 'hi' }, 0), 'bad-time'],
     [wa({ conversation: 'hi' }, 'soon'), 'bad-time'],
     [wa({ conversation: 'hi' }, NOW_S + 300), 'ok'],
     [wa({ conversation: 'hi' }, NOW_S + 301), 'bad-time'],
     [wa({ conversation: 'hi' }, NOW_S - 120), 'ok'],
     [wa({ conversation: 'hi' }, NOW_S - 121), 'stale'],
+    [wa({ videoMessage: {} }, NOW_S - 121), 'stale'],
     [wa({ conversation: 'hi' }, long), 'ok'],
   ]
-  for (const [m, want] of cases) assert.equal(reason(readInbound(m, LIMIT, 120, NOW_S)), want, JSON.stringify(m))
-  const r = readInbound(wa({ conversation: 'hi' }, long), LIMIT, 120, NOW_S)
+  for (const [m, want] of cases) assert.equal(reason(readInbound(m, 120, NOW_S)), want, JSON.stringify(m))
+  const r = readInbound(wa({ conversation: 'hi' }, long), 120, NOW_S)
   assert.ok(r.ok && r.value.time === NOW_S && r.value.kind === 'text')
+})
+
+test('readInbound maps each attachment to its MaiBot segment kind, name, type, size cap and caption', () => {
+  const media = (message: unknown) => {
+    const r = readInbound(wa(message), 120, NOW_S)
+    assert.ok(r.ok && r.value.kind === 'media', JSON.stringify(message))
+    return { ...r.value.media, text: r.value.text, len: r.value.fileLength }
+  }
+  const ctx = { expiration: 604800, stanzaId: 'q1', participant: HUMAN }
+  assert.deepEqual(
+    media({ imageMessage: { mimetype: 'image/jpeg', caption: '图', fileLength: 10, contextInfo: ctx } }),
+    {
+      kind: 'image',
+      name: 'image',
+      mime: 'image/jpeg',
+      maxBytes: 8 * MIB,
+      tooLarge: false,
+      text: '图',
+      len: 10,
+    },
+  )
+  assert.deepEqual(media({ imageMessage: { mimetype: 'image/heic' } }), {
+    kind: 'file',
+    name: 'image',
+    mime: 'image/heic',
+    maxBytes: 2 * MIB,
+    tooLarge: false,
+    text: '',
+    len: undefined,
+  })
+  assert.deepEqual(media({ stickerMessage: { mimetype: 'application/was', isLottie: true } }), {
+    kind: 'file',
+    name: 'sticker',
+    mime: 'application/was',
+    maxBytes: 2 * MIB,
+    tooLarge: false,
+    text: '',
+    len: undefined,
+  })
+  assert.deepEqual(media({ audioMessage: { mimetype: 'audio/ogg; codecs=opus', ptt: true, fileLength: 2048 } }), {
+    kind: 'voice',
+    name: 'voice',
+    mime: 'audio/ogg',
+    maxBytes: 16 * MIB,
+    tooLarge: false,
+    text: '',
+    len: 2048,
+  })
+  assert.deepEqual(media({ videoMessage: { caption: '片', fileLength: 2 * MIB + 1 } }), {
+    kind: 'file',
+    name: 'video',
+    mime: 'video/mp4',
+    maxBytes: 2 * MIB,
+    tooLarge: true,
+    text: '片',
+    len: 2 * MIB + 1,
+  })
+  assert.deepEqual(media({ ptvMessage: { mimetype: 'video/mp4' } }).name, 'video')
+  assert.deepEqual(
+    media({
+      documentWithCaptionMessage: {
+        message: { documentMessage: { fileName: 'a/b\\c\u0007.pdf', caption: '文', mimetype: 'Application/PDF' } },
+      },
+    }),
+    {
+      kind: 'file',
+      name: 'abc.pdf',
+      mime: 'application/pdf',
+      maxBytes: 2 * MIB,
+      tooLarge: false,
+      text: '文',
+      len: undefined,
+    },
+  )
+  assert.equal(media({ documentMessage: { fileName: '  ' } }).name, 'document')
+  assert.equal(media({ documentMessage: { fileName: 'x'.repeat(300) } }).name?.length, 255)
+  assert.equal(media({ documentMessage: { mimetype: 'not a mime' } }).mime, 'application/octet-stream')
+  // A disappearing reply keeps its quote context.
+  const r = readInbound(
+    wa({ ephemeralMessage: { message: { extendedTextMessage: { text: 'bot test', contextInfo: ctx } } } }),
+    120,
+    NOW_S,
+  )
+  assert.ok(r.ok && r.value.text === 'bot test' && r.value.context?.stanzaId === 'q1')
+})
+
+test('readInbound unwraps animated stickers and file names lose bidirectional controls', () => {
+  const r = readInbound(
+    wa({ lottieStickerMessage: { message: { stickerMessage: { isLottie: true, mimetype: 'application/was' } } } }),
+    120,
+    NOW_S,
+  )
+  assert.ok(r.ok && r.value.media?.kind === 'file' && r.value.media.name === 'sticker')
+  const d = readInbound(wa({ documentMessage: { fileName: 'invoice\u202Efdp.exe\u2066x\u200F' } }), 120, NOW_S)
+  assert.ok(d.ok && d.value.media?.name === 'invoicefdp.exex')
+})
+
+test('inboundType names the WhatsApp message type for drop logs without reading its content', () => {
+  assert.equal(inboundType(wa({ locationMessage: { degreesLatitude: 1 }, messageContextInfo: {} })), 'locationMessage')
+  assert.equal(inboundType(wa({ ephemeralMessage: { message: { reactionMessage: {} } } })), 'reactionMessage')
+  assert.equal(inboundType(wa({ editedMessage: { message: { conversation: 'secret' } } })), 'editedMessage')
+  assert.equal(inboundType(wa({ conversation: 'x', imageMessage: {} })), 'mixed')
+  assert.equal(inboundType(wa(null)), 'none')
+  assert.equal(inboundType(wa({ 'weird key!': {} })), 'none')
 })
 
 test('inboundSegments: replies only to known same-group messages; mentions are deduped and checked', () => {

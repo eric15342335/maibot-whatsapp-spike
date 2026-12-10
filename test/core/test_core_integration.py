@@ -21,9 +21,11 @@ from src.chat.utils import utils as chat_utils
 from src.common.data_models.message_component_data_model import (
     AtComponent,
     EmojiComponent,
+    FileComponent,
     ImageComponent,
     ReplyComponent,
     TextComponent,
+    VoiceComponent,
 )
 from src.config.config import global_config
 from src.platform_io.manager import PlatformIOManager
@@ -295,6 +297,43 @@ def _decode_inbound_media(frames: list[Json]) -> tuple[str, str]:
         base64.b64encode(img_comp.binary_data).decode(),
         base64.b64encode(emoji_comp.binary_data).decode(),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("configured")
+async def test_disappearing_view_once_voice_video_and_document_parse_as_maibot_components(
+    bridge: AdapterBridge,
+) -> None:
+    """Every attachment kind the adapter forwards is one MaiBot's own parser accepts, and processes to plain text."""
+    frames = bridge.call(op="attachments")["frames"]
+    assert len(frames) == 6
+    msgs = [to_session(f)[0] for f in frames]
+    comps = [m.raw_message.components for m in msgs]
+    (text,), (image,), (voice,), (video, video_cap), (doc, doc_cap), (big, big_cap) = comps
+    assert isinstance(text, TextComponent)
+    assert text.text == "bot test"
+    assert isinstance(image, ImageComponent)
+    assert image.binary_data.startswith(b"\x89PNG")
+    assert isinstance(voice, VoiceComponent)
+    assert voice.binary_data == b"OggS voice-note"
+    assert isinstance(video, FileComponent)
+    assert isinstance(video_cap, TextComponent)
+    assert (video.name, video.mime_type, video.size, video_cap.text) == ("video", "video/mp4", "14", "看片")
+    assert base64.b64decode(video.base64_data) == b"ftypmp42 video"
+    assert isinstance(doc, FileComponent)
+    assert isinstance(doc_cap, TextComponent)
+    assert (doc.name, doc.mime_type, doc_cap.text) == ("报告.pdf", "application/pdf", "请看")
+    assert base64.b64decode(doc.base64_data) == b"%PDF-1.7 document"
+    assert isinstance(big, FileComponent)
+    assert isinstance(big_cap, TextComponent)
+    assert (big.name, big.size, big.base64_data, big_cap.text) == ("video", str(17 * 1024 * 1024), "", "太大")
+    for m in msgs:
+        await m.process(enable_heavy_media_analysis=False, enable_voice_transcription=False)
+    plain = [m.processed_plain_text or "" for m in msgs]
+    assert plain[2] == "[语音消息]"
+    assert plain[3].startswith("[文件] video")
+    assert "报告.pdf" in plain[4]
+    assert "请看" in plain[4]
 
 
 @pytest.mark.asyncio

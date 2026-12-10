@@ -6,16 +6,18 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import sharp from 'sharp'
 import { readBoundedMedia, runLive } from '../src/live.ts'
-import { MAX_IMAGE_BYTES, detectImageMime, inboundSegments } from '../src/translate.ts'
+import { MAX_FILE_BYTES, MAX_IMAGE_BYTES, MAX_VOICE_BYTES, detectImageMime, inboundSegments } from '../src/translate.ts'
 import { Store } from '../src/store.ts'
 import {
   A,
+  B,
   BOT,
   GIF_BYTES,
   HUMAN,
   HUMAN_LID,
   JPEG_BYTES,
   K,
+  NOW,
   OTHER,
   PNG_BYTES,
   SELF_LID,
@@ -36,17 +38,26 @@ test('detectImageMime recognizes JPEG, PNG, GIF and WebP magic bytes and rejects
   assert.equal(detectImageMime(Buffer.alloc(0)), undefined)
 })
 
-test('unknown quote of a view-once or expiring image never leaks its caption', () => {
+const quoted = (caption: string) => [{ type: 'text', data: `[回复了一条作者未核验的消息: ${caption}] 回应` }]
+const meta = (extra: object = {}) => ({ type: 'file', data: { name: 'image', mime_type: 'image/png', ...extra } })
+const cap = { type: 'text', data: '图注' }
+const img = (id: string, extra: object = {}) =>
+  msg(id, A, '', { message: { imageMessage: { mimetype: 'image/png', caption: '图注', ...extra } } })
+const dropLog = (logs: Record<string, unknown>[]) => logs.filter(l => l.event === 'drop')
+
+test('unknown quote of a view-once, expiring, video or document message shows its caption like any other', () => {
   const s = new Store(null, BOT)
   const seg = (quotedMessage: object) =>
     inboundSegments(BOT, A, { text: '回应', time: 1, context: { stanzaId: 'u', participant: HUMAN, quotedMessage } }, s)
-  assert.deepEqual(seg({ imageMessage: { caption: '普通图注' } }), [
-    { type: 'text', data: '[回复了一条作者未核验的消息: 普通图注] 回应' },
-  ])
-  assert.deepEqual(seg({ imageMessage: { caption: '阅后即焚', viewOnce: true } }), [{ type: 'text', data: '回应' }])
-  assert.deepEqual(seg({ imageMessage: { caption: '限时图', contextInfo: { expiration: 86400 } } }), [
-    { type: 'text', data: '回应' },
-  ])
+  assert.deepEqual(seg({ imageMessage: { caption: '普通图注' } }), quoted('普通图注'))
+  assert.deepEqual(seg({ imageMessage: { caption: '阅后即焚', viewOnce: true } }), quoted('阅后即焚'))
+  assert.deepEqual(seg({ imageMessage: { caption: '限时图', contextInfo: { expiration: 86400 } } }), quoted('限时图'))
+  assert.deepEqual(seg({ viewOnceMessageV2: { message: { imageMessage: { caption: '包装' } } } }), quoted('包装'))
+  assert.deepEqual(seg({ videoMessage: { caption: '视频' } }), quoted('视频'))
+  assert.deepEqual(
+    seg({ documentWithCaptionMessage: { message: { documentMessage: { caption: '文件' } } } }),
+    quoted('文件'),
+  )
 })
 
 test('inbound image with caption, quote and mention forwards image + text segments and marks read', async () => {
@@ -87,13 +98,14 @@ test('inbound image without caption and inbound WebP sticker forward cleanly', a
   assert.deepEqual(mai.frames[1].message_segment.data, [{ type: 'emoji', data: WEBP_BYTES.toString('base64') }])
 })
 
-test('inbound image rejection paths: missing downloader, error category without raw text, bad magic, undeclared/declared oversize, kill switch', async t => {
+test('an image that cannot be attached still reaches MaiBot as file metadata plus caption, and logs why', async t => {
   // Missing downloader
   const noDl = setup()
-  await noDl.emit([msg('m1', A, '', { message: { imageMessage: { mimetype: 'image/png' } } })])
-  assert.equal(noDl.mai.frames.length, 0)
+  await noDl.emit([img('m1')])
+  assert.deepEqual(noDl.mai.frames[0].message_segment.data, [meta(), cap])
   assert.equal(noDl.a.dropped.media, 1)
-  assert.equal(noDl.wa.reads.length, 0)
+  assert.deepEqual(dropLog(noDl.logs), [{ event: 'drop', reason: 'media-unsupported', group: A, kept: 'metadata' }])
+  assert.ok(noDl.logs.some(l => l.event === 'inbound' && l.media === 'file-meta'))
 
   // Download failure logs category/status without arbitrary exception text (such as signed URLs or captions)
   const failDl = setup({
@@ -103,18 +115,26 @@ test('inbound image rejection paths: missing downloader, error category without 
       throw err
     },
   })
-  await failDl.emit([msg('m2', A, '', { message: { imageMessage: { mimetype: 'image/png' } } })])
-  assert.equal(failDl.mai.frames.length, 0)
+  await failDl.emit([img('m2', { fileLength: 70 })])
+  assert.deepEqual(failDl.mai.frames[0].message_segment.data, [meta({ size: '70' }), cap])
   assert.equal(failDl.a.dropped.media, 1)
   assert.ok(!JSON.stringify(failDl.logs).includes('secret-signed-token'))
-  assert.ok(
-    failDl.logs.some(l => l.reason === 'media-download-failed' && l.category === 'download-error' && l.status === 404),
-  )
+  assert.ok(!JSON.stringify(failDl.logs).includes('图注'), 'captions never enter logs')
+  assert.deepEqual(dropLog(failDl.logs), [
+    {
+      event: 'drop',
+      reason: 'media-download-failed',
+      group: A,
+      kept: 'metadata',
+      category: 'download-error',
+      status: 404,
+    },
+  ])
 
-  // Invalid magic bytes disguised as JPEG
+  // Invalid magic bytes disguised as PNG
   const badMagic = setup({ downloadMedia: async () => Buffer.from('<html>not an image</html>') })
-  await badMagic.emit([msg('m3', A, '', { message: { imageMessage: { mimetype: 'image/jpeg' } } })])
-  assert.equal(badMagic.mai.frames.length, 0)
+  await badMagic.emit([img('m3')])
+  assert.deepEqual(badMagic.mai.frames[0].message_segment.data, [meta(), cap])
   assert.equal(badMagic.a.dropped.media, 1)
 
   // Declared fileLength too large (downloader never even called)
@@ -125,22 +145,21 @@ test('inbound image rejection paths: missing downloader, error category without 
       return PNG_BYTES
     },
   })
-  await bigDeclared.emit([
-    msg('m4', A, '', { message: { imageMessage: { mimetype: 'image/png', fileLength: MAX_IMAGE_BYTES + 1 } } }),
-  ])
+  await bigDeclared.emit([img('m4', { fileLength: MAX_IMAGE_BYTES + 1 })])
   assert.equal(called, 0)
+  assert.deepEqual(bigDeclared.mai.frames[0].message_segment.data, [meta({ size: String(MAX_IMAGE_BYTES + 1) }), cap])
   assert.equal(bigDeclared.a.dropped.media, 1)
 
-  // Undeclared exact boundary: MAX_IMAGE_BYTES accepted, MAX_IMAGE_BYTES + 1 rejected
+  // Undeclared exact boundary: MAX_IMAGE_BYTES accepted, MAX_IMAGE_BYTES + 1 falls back to metadata
   const exactBuf = Buffer.concat([PNG_BYTES, Buffer.alloc(MAX_IMAGE_BYTES - PNG_BYTES.length)])
   const overBuf = Buffer.concat([PNG_BYTES, Buffer.alloc(MAX_IMAGE_BYTES + 1 - PNG_BYTES.length)])
   let nextBuf = exactBuf
   const boundary = setup({ downloadMedia: async () => nextBuf })
-  await boundary.emit([msg('m-exact', A, '', { message: { imageMessage: { mimetype: 'image/png' } } })])
-  assert.equal(boundary.mai.frames.length, 1)
+  await boundary.emit([img('m-exact')])
+  assert.equal(boundary.mai.frames[0].message_segment.data[0].type, 'image')
   nextBuf = overBuf
-  await boundary.emit([msg('m-over', A, '', { message: { imageMessage: { mimetype: 'image/png' } } })])
-  assert.equal(boundary.mai.frames.length, 1)
+  await boundary.emit([img('m-over')])
+  assert.deepEqual(boundary.mai.frames[1].message_segment.data, [meta({ size: String(MAX_IMAGE_BYTES + 1) }), cap])
   assert.equal(boundary.a.dropped.media, 1)
 
   // Kill switch pulled during download
@@ -157,6 +176,199 @@ test('inbound image rejection paths: missing downloader, error category without 
   await killed.emit([msg('m5', A, '', { message: { imageMessage: { mimetype: 'image/png' } } })])
   assert.equal(killed.mai.frames.length, 0)
   assert.equal(killed.store.seen(K(A, HUMAN, 'm5')), false)
+  assert.deepEqual(dropLog(killed.logs), [{ event: 'drop', reason: 'kill-switch', group: A }])
+})
+
+const OGG_BYTES = Buffer.from('OggS\x00\x02voice-note', 'binary')
+const MP4_BYTES = Buffer.from('\x00\x00\x00\x18ftypmp42video', 'binary')
+const PDF_BYTES = Buffer.from('%PDF-1.7 document', 'binary')
+
+test('voice notes, videos, documents and view-once media reach MaiBot as voice and file segments with captions', async () => {
+  const calls: { max: number; timeout: number }[] = []
+  let next = OGG_BYTES
+  const { mai, emit, logs, wa } = setup({
+    downloadMedia: async (_m, max, timeout) => {
+      calls.push({ max, timeout })
+      return next
+    },
+  })
+  const timer = { expiration: 604800 }
+  // Voice note in a disappearing chat, sent as view-once.
+  await emit([
+    msg('v1', A, '', {
+      message: {
+        viewOnceMessageV2Extension: {
+          message: {
+            audioMessage: { mimetype: 'audio/ogg; codecs=opus', ptt: true, viewOnce: true, contextInfo: timer },
+          },
+        },
+      },
+    }),
+  ])
+  next = MP4_BYTES
+  await emit([
+    msg('vid1', A, '', {
+      message: { videoMessage: { mimetype: 'video/mp4', caption: '看片', fileLength: MP4_BYTES.length } },
+    }),
+  ])
+  next = PDF_BYTES
+  await emit([
+    msg('doc1', A, '', {
+      message: {
+        documentWithCaptionMessage: {
+          message: {
+            documentMessage: {
+              mimetype: 'application/pdf',
+              fileName: '报告.pdf',
+              caption: '请看 @111',
+              contextInfo: { mentionedJid: [HUMAN] },
+            },
+          },
+        },
+      },
+    }),
+  ])
+  next = JPEG_BYTES
+  await emit([
+    msg('vo1', A, '', {
+      message: {
+        viewOnceMessageV2: {
+          message: { imageMessage: { mimetype: 'image/jpeg', caption: '只看一次', viewOnce: true } },
+        },
+      },
+    }),
+  ])
+  assert.deepEqual(
+    mai.frames.map(f => f.message_segment.data),
+    [
+      [{ type: 'voice', data: OGG_BYTES.toString('base64') }],
+      [
+        {
+          type: 'file',
+          data: {
+            name: 'video',
+            size: String(MP4_BYTES.length),
+            mime_type: 'video/mp4',
+            base64: MP4_BYTES.toString('base64'),
+          },
+        },
+        { type: 'text', data: '看片' },
+      ],
+      [
+        {
+          type: 'file',
+          data: {
+            name: '报告.pdf',
+            size: String(PDF_BYTES.length),
+            mime_type: 'application/pdf',
+            base64: PDF_BYTES.toString('base64'),
+          },
+        },
+        { type: 'text', data: '请看' },
+        { type: 'at', data: HUMAN },
+      ],
+      [
+        { type: 'image', data: JPEG_BYTES.toString('base64') },
+        { type: 'text', data: '只看一次' },
+      ],
+    ],
+  )
+  assert.deepEqual(calls, [
+    { max: MAX_VOICE_BYTES, timeout: 60_000 },
+    { max: MAX_FILE_BYTES, timeout: 60_000 },
+    { max: MAX_FILE_BYTES, timeout: 60_000 },
+    { max: MAX_IMAGE_BYTES, timeout: 15_000 },
+  ])
+  assert.deepEqual(
+    logs.filter(l => l.event === 'inbound').map(l => l.media),
+    ['voice', 'file', 'file', 'image'],
+  )
+  assert.equal(logs.filter(l => l.event === 'drop').length, 0)
+  assert.equal(wa.reads.length, 4)
+  const logText = JSON.stringify(logs)
+  for (const secret of ['报告', '看片', OGG_BYTES.toString('base64'), PDF_BYTES.toString('base64')])
+    assert.ok(!logText.includes(secret), 'no file names, captions or bytes in logs')
+})
+
+test('a file over 2 MiB or a voice note over 16 MiB is never downloaded and reaches MaiBot as metadata plus caption', async () => {
+  let called = 0
+  const { mai, emit, logs } = setup({
+    downloadMedia: async () => {
+      called++
+      return MP4_BYTES
+    },
+  })
+  const big = MAX_FILE_BYTES + 1
+  await emit([
+    msg('big', A, '', { message: { videoMessage: { mimetype: 'video/mp4', caption: '大视频', fileLength: big } } }),
+    msg('bigvoice', A, '', { message: { audioMessage: { mimetype: 'audio/ogg', fileLength: MAX_VOICE_BYTES + 1 } } }),
+  ])
+  assert.equal(called, 0)
+  assert.deepEqual(
+    mai.frames.map(f => f.message_segment.data),
+    [
+      [
+        { type: 'file', data: { name: 'video', size: String(big), mime_type: 'video/mp4' } },
+        { type: 'text', data: '大视频' },
+      ],
+      [{ type: 'file', data: { name: 'voice', size: String(MAX_VOICE_BYTES + 1), mime_type: 'audio/ogg' } }],
+    ],
+  )
+  assert.deepEqual(
+    logs.filter(l => l.event === 'drop'),
+    [
+      { event: 'drop', reason: 'media-too-large', group: A, kept: 'metadata' },
+      { event: 'drop', reason: 'media-too-large', group: A, kept: 'metadata' },
+    ],
+  )
+})
+
+test('metadata fallback is logged only when the message reaches MaiBot; a failed MaiBot write logs one drop', async () => {
+  const down = setup()
+  down.mai.connected = false
+  await down.emit([img('d1')])
+  assert.deepEqual(dropLog(down.logs), [{ event: 'drop', reason: 'maibot-down', group: A }])
+  const broken = setup()
+  broken.mai.send = async () => {
+    throw new Error('link broke')
+  }
+  await broken.emit([img('d2')])
+  assert.deepEqual(dropLog(broken.logs), [
+    { event: 'drop', reason: 'maibot-write-failed', group: A, message: 'link broke' },
+  ])
+  assert.deepEqual(broken.wa.reads, [])
+})
+
+test('a slow download does not age out messages that arrived on time behind it', async () => {
+  let clock = NOW
+  let release!: () => void
+  const gate = new Promise<void>(r => {
+    release = r
+  })
+  const { a, mai, wa, logs } = setup({
+    now: () => clock,
+    downloadMedia: async () => {
+      await gate
+      return MP4_BYTES
+    },
+  })
+  wa.ev.emit('messages.upsert', { type: 'notify', messages: [msg('slow', A, '', { message: { videoMessage: {} } })] })
+  wa.ev.emit('messages.upsert', { type: 'notify', messages: [msg('fresh', B, '准时')] })
+  clock = NOW + 200_000 // past the 120 s age limit while the video downloads
+  release()
+  await a.idle()
+  assert.deepEqual(
+    mai.frames.map(f => f.message_info.message_id),
+    [K(A, HUMAN, 'slow'), K(B, HUMAN, 'fresh')],
+  )
+  assert.equal(dropLog(logs).length, 0)
+})
+
+test('a private voice note is logged without the person id', async () => {
+  const { mai, emit, logs } = setup({ privateChats: true, downloadMedia: async () => OGG_BYTES })
+  await emit([msg('pv', HUMAN, '', { message: { audioMessage: { mimetype: 'audio/ogg', ptt: true } } })])
+  assert.deepEqual(mai.frames[0].message_segment.data, [{ type: 'voice', data: OGG_BYTES.toString('base64') }])
+  assert.ok(!JSON.stringify(logs).includes('111'), 'no private-chat ids in logs')
 })
 
 test('outbound image and emoji segments send properly formatted WhatsApp media messages', async () => {

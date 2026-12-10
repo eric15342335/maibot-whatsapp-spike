@@ -91,9 +91,9 @@ test('a mixed upsert where MaiBot rejects one frame still marks the others read'
   assert.deepEqual(ids(wa), [['q1', 'q3']])
 })
 
-test('an unsupported (media) message is not marked read', async () => {
+test('an unsupported message is not marked read', async () => {
   const { wa, mai, emit } = setup()
-  await emit([msg('u1', A, '', { message: { imageMessage: { caption: 'pic' } } })])
+  await emit([msg('u1', A, '', { message: { locationMessage: { degreesLatitude: 22.3 } } })])
   assert.equal(mai.frames.length, 0)
   assert.deepEqual(wa.reads, [])
 })
@@ -133,7 +133,7 @@ test('no receipt when MaiBot rejects the frame, and later messages still work', 
   }
   await emit([msg('f1', A, 'hi')])
   assert.deepEqual(wa.reads, [])
-  assert.ok(logs.some(l => l.event === 'error'))
+  assert.ok(logs.some(l => l.event === 'drop' && l.reason === 'maibot-write-failed'))
   mai.send = send
   await emit([msg('f2', A, 'again')])
   assert.deepEqual(ids(wa), [['f2']])

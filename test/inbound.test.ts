@@ -70,35 +70,90 @@ test('LID seen first stays stable after a later verified mapping; no digit infer
   )
 })
 
-test('ignored inputs: history, DMs, other groups, malformed, unsupported media, view-once, ephemeral, edits, stale', async () => {
-  const { mai, emit, a } = setup()
+test('every ignored input logs a drop line with its reason: history, DMs, other groups, malformed, edits, reactions, stale', async () => {
+  const { mai, emit, a, logs } = setup()
   await emit([
     msg('bad-fromme', A, 'mismatched pn', { fromMe: true, participant: HUMAN }),
     msg('dm', HUMAN, 'dm'),
     msg('blocked', C, 'other group'),
     msg('bad id!', A, 'bad id'),
     msg('nop', A, 'no participant', { participant: 'not-a-jid' }),
-    msg('vid', A, '', { message: { videoMessage: { caption: 'x' } } }),
-    msg('aud', A, '', { message: { audioMessage: {} } }),
-    msg('doc', A, '', { message: { documentMessage: {} } }),
-    msg('vo', A, '', { message: { viewOnceMessage: { message: { conversation: 'secret' } } } }),
-    msg('vo-img', A, '', { message: { imageMessage: { viewOnce: true, mimetype: 'image/jpeg' } } }),
-    msg('eph', A, '', { message: { ephemeralMessage: { message: { conversation: 'secret' } } } }),
-    msg('exp', A, '', { message: ext('disappearing', { expiration: 86400 }) }),
     msg('edit', A, '', { message: { protocolMessage: { type: 14 } } }),
+    msg('edit2', A, '', { message: { editedMessage: { message: { conversation: 'secret edit' } } } }),
     msg('react', A, '', { message: { reactionMessage: { text: '👍' } } }),
+    msg('loc', A, '', { message: { locationMessage: { degreesLatitude: 22.3 } } }),
     msg('mixed', A, '', { message: { conversation: 'x', imageMessage: {} } }),
     msg('empty', A, '   '),
-    msg('long', A, 'x'.repeat(4001)),
     msg('old', A, 'stale', { ts: NOW_S - 121 }),
     msg('future', A, 'future', { ts: NOW_S + 3600 }),
+    msg('status', 'status@broadcast', 'status post'),
   ])
-  await emit([msg('hist', A, 'history')], 'append')
+  await emit([msg('hist', A, 'history'), msg('hist2', A, 'history')], 'append')
   for (const bad of [null, {}, { type: 'notify' }, { type: 'notify', messages: [null, { key: null }] }]) {
     await a.receive(bad)
   }
   assert.equal(mai.frames.length, 0)
   assert.equal(a.dropped.stale, 1)
+  assert.deepEqual(
+    logs.filter(l => l.event === 'drop'),
+    [
+      { event: 'drop', reason: 'foreign-from-me', group: A },
+      { event: 'drop', reason: 'private-off', chat: 'private' },
+      { event: 'drop', reason: 'group-not-allowed', group: C },
+      { event: 'drop', reason: 'bad-id' },
+      { event: 'drop', reason: 'not-a-user', group: A },
+      { event: 'drop', reason: 'unsupported', group: A, type: 'protocolMessage' },
+      { event: 'drop', reason: 'unsupported', group: A, type: 'editedMessage' },
+      { event: 'drop', reason: 'unsupported', group: A, type: 'reactionMessage' },
+      { event: 'drop', reason: 'unsupported', group: A, type: 'locationMessage' },
+      { event: 'drop', reason: 'unsupported', group: A, type: 'mixed' },
+      { event: 'drop', reason: 'empty', group: A },
+      { event: 'drop', reason: 'stale', group: A },
+      { event: 'drop', reason: 'bad-time', group: A },
+      { event: 'drop', reason: 'other-chat' },
+      { event: 'drop', reason: 'not-notify', count: 2 },
+      { event: 'drop', reason: 'bad-id' },
+      { event: 'drop', reason: 'bad-id' },
+    ],
+  )
+  assert.ok(!JSON.stringify(logs).includes('secret'), 'no message text in logs')
+})
+
+test('disappearing, view-once and long texts reach MaiBot like ordinary ones (the Bot Test incident)', async () => {
+  const { mai, emit, logs } = setup()
+  const timer = { expiration: 604800, ephemeralSettingTimestamp: NOW_S - 100, disappearingMode: { initiator: 0 } }
+  await emit([
+    // A group with disappearing messages on: every message carries contextInfo.expiration.
+    msg('exp', A, '', {
+      message: { extendedTextMessage: { text: 'bot test', contextInfo: timer }, messageContextInfo: {} },
+    }),
+    msg('eph', A, '', {
+      message: { ephemeralMessage: { message: { extendedTextMessage: { text: '限时', contextInfo: timer } } } },
+    }),
+    msg('vo', A, '', { message: { viewOnceMessage: { message: { conversation: '一次' } } } }),
+    msg('long', A, 'x'.repeat(4001)),
+  ])
+  assert.deepEqual(
+    mai.frames.map(f => f.message_segment.data),
+    [
+      [{ type: 'text', data: 'bot test' }],
+      [{ type: 'text', data: '限时' }],
+      [{ type: 'text', data: '一次' }],
+      [{ type: 'text', data: 'x'.repeat(4001) }],
+    ],
+  )
+  assert.equal(logs.filter(l => l.event === 'inbound' && l.group === A).length, 4)
+  assert.equal(logs.filter(l => l.event === 'drop').length, 0)
+})
+
+test('an exact repeat of a forwarded message logs a duplicate drop', async () => {
+  const { emit, logs } = setup()
+  const same = msg('d1', A, 'one')
+  await emit([same, same])
+  assert.deepEqual(
+    logs.filter(l => l.event === 'drop'),
+    [{ event: 'drop', reason: 'duplicate', group: A }],
+  )
 })
 
 test('duplicate stanza ids across groups and senders stay isolated; exact repeats deduped', async () => {
@@ -136,8 +191,8 @@ test('quotes: same-group known target only; unknown or cross-group quotes droppe
 test('PN-addressed sender with LID alt is linked, and the pair is saved even when the message is dropped', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wa-alt-'))
   const { mai, emit } = setup({ dir })
-  await emit([msg('i1', A, '', { participant: HUMAN, participantAlt: HUMAN_LID, message: { videoMessage: {} } })])
-  assert.equal(mai.frames.length, 0, 'video dropped')
+  await emit([msg('i1', A, '', { participant: HUMAN, participantAlt: HUMAN_LID, message: { reactionMessage: {} } })])
+  assert.equal(mai.frames.length, 0, 'reaction dropped')
   assert.equal(new Store(dir, BOT).pairOf(HUMAN_LID), HUMAN, 'pair persisted before the drop')
   await emit([msg('p2', A, 'pn', { participant: HUMAN, participantAlt: HUMAN_LID })])
   await emit([msg('l3', A, 'lid', { participant: HUMAN_LID })])
