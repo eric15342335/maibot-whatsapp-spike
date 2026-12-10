@@ -110,7 +110,7 @@ test('every ignored input logs a drop line with its reason: history, DMs, other 
       { event: 'drop', reason: 'empty', group: A },
       { event: 'drop', reason: 'stale', group: A },
       { event: 'drop', reason: 'bad-time', group: A },
-      { event: 'drop', reason: 'other-chat' },
+      { event: 'drop', reason: 'status' },
       { event: 'drop', reason: 'not-notify', count: 2 },
       { event: 'drop', reason: 'bad-id' },
       { event: 'drop', reason: 'bad-id' },

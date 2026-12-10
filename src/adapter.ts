@@ -527,16 +527,17 @@ export class Adapter {
     const kind = chatKind(k.remoteJid)
     const chatJid = k.remoteJid as string
     const isGroup = kind === 'group'
+    const isPrivate = kind === 'private' || kind === 'broadcast'
     // Only the receiving pass logs, so a message never logs twice.
     const drop = (reason: string) => {
-      if (mutate) this.#dropIn(reason, kind === 'other' ? undefined : { isGroup, chatJid })
+      if (mutate) this.#dropIn(reason, isGroup || isPrivate ? { isGroup, chatJid } : undefined)
       return undefined
     }
-    if (kind === 'other') {
+    if (kind === 'other' || kind === 'status' || kind === 'channel') {
       if (mutate) this.dropped.otherChat++
-      return drop('other-chat')
+      return drop(kind === 'other' ? 'other-chat' : kind)
     }
-    if (kind === 'private' && !this.#o.privateChats) {
+    if (isPrivate && !this.#o.privateChats) {
       if (mutate) this.dropped.private++
       return drop('private-off')
     }
@@ -559,6 +560,19 @@ export class Adapter {
       if (!isUserJid(rawPart)) return drop('not-a-user')
       if (store.isSelf(rawPart)) return { isGroup: true, chatJid, isManualSelf: true, rawPeer: '', altPeer: '' }
       return { isGroup: true, chatJid, isManualSelf: false, rawPeer: rawPart, altPeer: altPart }
+    }
+
+    if (kind === 'broadcast') {
+      // A broadcast-list message shows up in the sender's private chat, so it is a private message from its sender, and
+      // replies go to the jid they wrote from, never to the list. The owner's own list sends have no single peer.
+      if (k.fromMe) return drop('own-broadcast')
+      const sender = normJid(k.participant)
+      if (!isUserJid(sender)) return drop('not-a-user')
+      const alt = normJid(k.remoteJidAlt) // Baileys puts the sender's other id here for every chat but a group
+      // Baileys sets fromMe only when the sender is the bot's phone number, so check both ids.
+      if (store.isSelf(sender) || store.isSelf(alt)) return drop('own-broadcast')
+      if (mutate) this.#learnAlt(sender, alt)
+      return { isGroup: false, chatJid, isManualSelf: false, rawPeer: sender, altPeer: alt }
     }
 
     const normRemote = normJid(chatJid)
@@ -613,7 +627,10 @@ export class Adapter {
     const media = attached?.segment
     if (this.#killed()) return void this.#dropIn('kill-switch', cls)
 
-    const rawChats = isGroup ? [chatJid] : [rawPeer, ...(isUserJid(altPeer) ? [altPeer] : [])]
+    // A quote inside a broadcast-list message names the list as its chat.
+    const rawChats = isGroup
+      ? [chatJid]
+      : [rawPeer, ...(isUserJid(altPeer) ? [altPeer] : []), ...(chatKind(chatJid) === 'broadcast' ? [chatJid] : [])]
     const segments = inboundSegments(this.#o.account, chat, content.value, store, rawChats, media)
     if (!segments.length) return void this.#dropIn('empty', cls)
 
@@ -662,7 +679,8 @@ export class Adapter {
       ...(media ? { media: media.type === 'file' && !media.data.base64 ? 'file-meta' : media.type } : {}),
       ...(isManualSelf ? { manual: true } : {}),
     })
-    return isManualSelf ? undefined : k
+    // No read receipt for a broadcast-list message: Baileys would address it to the list.
+    return isManualSelf || chatKind(chatJid) === 'broadcast' ? undefined : k
   }
 
   /** Log an inbound message the adapter does not forward, or forwards without its attachment. Private chats are logged without the person's id. */

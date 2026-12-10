@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { A, BOT, HUMAN, HUMAN_LID, K, NOW_S, OTHER, SELF_LID, baseEnv, ext, msg, setup } from './helpers.ts'
+import { A, BOT, HUMAN, HUMAN_LID, K, NOW_S, OTHER, PNG_BYTES, SELF_LID, baseEnv, ext, msg, setup } from './helpers.ts'
 import { Store } from '../src/store.ts'
 import { ConfigError, loadConfig } from '../src/config.ts'
 import { mkdtempSync } from 'node:fs'
@@ -18,6 +18,7 @@ const pframe = (id: string, user: string, data: unknown[]) => ({
   message_segment: { type: 'seglist', data },
 })
 const BASE = baseEnv()
+const LIST = '1765000000@broadcast'
 const T = [{ type: 'text', data: '你好呀' }]
 const rejects = (logs: Record<string, unknown>[]) => logs.filter(l => l.event === 'reject').map(l => l.reason)
 
@@ -31,15 +32,84 @@ test('private chats are off by default: DMs dropped and counted, private replies
   assert.deepEqual(rejects(logs), ['private'])
 })
 
-test('status, broadcast and newsletter chats are dropped and counted', async () => {
-  const { a, mai, emit } = setup({ privateChats: true })
+test('status, channel, unknown chats and own broadcast-list sends are dropped with a reason and no ids', async () => {
+  const { a, mai, emit, logs } = setup({ privateChats: true })
   await emit([
     msg('s1', 'status@broadcast', 'story'),
-    msg('s2', '12345@broadcast', 'list'),
     msg('s3', '12345@newsletter', 'channel'),
+    msg('s4', 'weird@server', 'other'),
+    msg('s5', LIST, 'to my list', { fromMe: true, participant: BOT }),
+    msg('s6', LIST, 'no sender', { participant: 'nobody' }),
+    // The owner's LID before the adapter knows it, with the owner's phone number as the alt id.
+    msg('s7', LIST, 'own list, lid', { participant: '888@lid', remoteJidAlt: BOT }),
+    msg('s8', 'status_1@broadcast', 'status variant'),
   ])
   assert.equal(mai.frames.length, 0)
-  assert.equal(a.dropped.otherChat, 3)
+  assert.equal(a.dropped.otherChat, 4)
+  assert.deepEqual(
+    logs.filter(l => l.event === 'drop'),
+    [
+      { event: 'drop', reason: 'status' },
+      { event: 'drop', reason: 'channel' },
+      { event: 'drop', reason: 'other-chat' },
+      { event: 'drop', reason: 'own-broadcast', chat: 'private' },
+      { event: 'drop', reason: 'not-a-user', chat: 'private' },
+      { event: 'drop', reason: 'own-broadcast', chat: 'private' },
+      { event: 'drop', reason: 'status' },
+    ],
+  )
+  assert.ok(!/12345|1765000000|111|321/.test(JSON.stringify(logs)), 'no list or person ids in logs')
+})
+
+test('a received broadcast-list text or image reaches MaiBot as a private message from its sender, and the reply goes to the sender', async () => {
+  const { a, wa, mai, emit, out, logs, store } = setup({ privateChats: true, downloadMedia: async () => PNG_BYTES })
+  // Baileys 7: the list is the chat, the sender is the participant (LID), with the phone number in remoteJidAlt.
+  await emit([msg('b1', LIST, '群发你好', { participant: HUMAN_LID, remoteJidAlt: HUMAN })])
+  await emit([
+    msg('b2', LIST, '', {
+      participant: HUMAN_LID,
+      remoteJidAlt: HUMAN,
+      message: { imageMessage: { mimetype: 'image/png', caption: '群发图片' } },
+    }),
+  ])
+  assert.equal(mai.frames.length, 2)
+  for (const f of mai.frames) {
+    assert.equal(f.message_info.group_info, undefined)
+    assert.equal(f.message_info.user_info.user_id, HUMAN)
+  }
+  assert.equal(mai.frames[0].message_info.message_id, K(HUMAN, HUMAN, 'b1'))
+  assert.deepEqual(mai.frames[0].message_segment.data, [{ type: 'text', data: '群发你好' }])
+  assert.deepEqual(mai.frames[1].message_segment.data, [
+    { type: 'image', data: PNG_BYTES.toString('base64') },
+    { type: 'text', data: '群发图片' },
+  ])
+  assert.equal(store.pairOf(HUMAN_LID), HUMAN, 'the LID and phone number pair is learned from the participant')
+  assert.equal(a.dropped.otherChat, 0)
+  assert.deepEqual(wa.reads, [], 'no read receipt is addressed to the list')
+  await out(pframe('mai-b1', HUMAN, [{ type: 'reply', data: K(HUMAN, HUMAN, 'b1') }, ...T]))
+  assert.equal(wa.sends.length, 1)
+  assert.equal(wa.sends[0]!.g, HUMAN_LID, 'the reply goes to the jid the sender wrote from, never the list')
+  assert.equal(wa.sends[0]!.opts.quoted.key.id, 'b1')
+  assert.ok(!wa.sends.some(s => s.g.endsWith('@broadcast')))
+  assert.deepEqual(
+    logs.filter(l => l.event === 'inbound'),
+    [
+      { event: 'inbound', chat: 'private', segments: 1 },
+      { event: 'inbound', chat: 'private', segments: 2, media: 'image' },
+    ],
+  )
+  assert.ok(!/12345|1765000000|111|321/.test(JSON.stringify(logs)), 'no list or person ids in logs')
+})
+
+test('broadcast-list messages follow WA_PRIVATE_CHATS and are dropped when private chats are off', async () => {
+  const { a, mai, emit, logs } = setup()
+  await emit([msg('b1', LIST, 'hi', { participant: HUMAN })])
+  assert.equal(mai.frames.length, 0)
+  assert.equal(a.dropped.private, 1)
+  assert.deepEqual(
+    logs.filter(l => l.event === 'drop'),
+    [{ event: 'drop', reason: 'private-off', chat: 'private' }],
+  )
 })
 
 test('a DM reaches MaiBot without group_info, keyed by the canonical sender; the log has no person id', async () => {

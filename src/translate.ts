@@ -29,6 +29,10 @@ const WRAPPER_KEYS = new Set([
 ])
 // Media hosts Baileys may fetch from. Any other url in a message is dropped, so a sender cannot point a download elsewhere.
 const MEDIA_HOST = /(^|\.)whatsapp\.net$/
+// Broadcast lists have numeric ids. status@broadcast (and its status_<n> variants) is the status feed.
+const BROADCAST_JID = /^\d{1,32}@broadcast$/
+const STATUS_JID = /^status(_\d+)?@broadcast$/
+const CHANNEL_JID = /^[\w.-]{1,64}@newsletter$/
 const MIME_RE = /^[a-z0-9][\w.+-]{0,63}\/[\w.+-]{1,63}$/
 const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif'])
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/
@@ -54,10 +58,13 @@ export interface Directory {
 
 export const isUserJid = (x: unknown): x is string => typeof x === 'string' && (PN_JID.test(x) || LID_JID.test(x))
 
-/** What kind of chat a message came from. Status updates, broadcast lists, newsletters and anything else are 'other'. */
-export function chatKind(jid: unknown): 'group' | 'private' | 'other' {
+/** What kind of chat a message came from: a group, a private chat, a broadcast list, status, a channel, or anything else. */
+export function chatKind(jid: unknown): 'group' | 'private' | 'broadcast' | 'status' | 'channel' | 'other' {
   if (typeof jid !== 'string') return 'other'
   if (GROUP_JID.test(jid)) return 'group'
+  if (STATUS_JID.test(jid)) return 'status'
+  if (BROADCAST_JID.test(jid)) return 'broadcast'
+  if (CHANNEL_JID.test(jid)) return 'channel'
   return isUserJid(normJid(jid)) ? 'private' : 'other'
 }
 export function normJid(x: unknown): string {
