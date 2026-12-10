@@ -10,6 +10,7 @@ import {
   STANZA_ID,
   chatKind,
   detectImageMime,
+  downloadTarget,
   inboundFrame,
   inboundSegments,
   inboundType,
@@ -698,7 +699,11 @@ export class Adapter {
     const image = media.kind === 'image' || media.kind === 'emoji'
     let buf: Buffer
     try {
-      buf = await this.#o.downloadMedia(m, media.maxBytes, image ? MEDIA_DOWNLOAD_TIMEOUT_MS : FILE_DOWNLOAD_TIMEOUT_MS)
+      buf = await this.#o.downloadMedia(
+        downloadTarget(m),
+        media.maxBytes,
+        image ? MEDIA_DOWNLOAD_TIMEOUT_MS : FILE_DOWNLOAD_TIMEOUT_MS,
+      )
     } catch (e) {
       return meta(declared, 'media-download-failed', classifyMediaError(e))
     }

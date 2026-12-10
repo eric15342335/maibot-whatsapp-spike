@@ -27,6 +27,8 @@ const WRAPPER_KEYS = new Set([
   'documentWithCaptionMessage',
   'lottieStickerMessage',
 ])
+// Media hosts Baileys may fetch from. Any other url in a message is dropped, so a sender cannot point a download elsewhere.
+const MEDIA_HOST = /(^|\.)whatsapp\.net$/
 const MIME_RE = /^[a-z0-9][\w.+-]{0,63}\/[\w.+-]{1,63}$/
 const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif'])
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/
@@ -271,6 +273,27 @@ export function readInbound(m: WAMessage, maxAgeSec: number, nowSec: number): Re
     ...(len !== undefined ? { fileLength: len } : {}),
     media: { ...media, tooLarge: len !== undefined && len > media.maxBytes },
   })
+}
+
+/**
+ * The message to hand to Baileys' downloader: wrappers removed (Baileys does not remove the animated sticker one), and
+ * the media url kept only on a WhatsApp host. Without it Baileys builds the url from directPath on its default host.
+ */
+export function downloadTarget(m: WAMessage): WAMessage {
+  const body = unwrapMessage(m.message)
+  const type = body && typeof body === 'object' ? presentKeys(body)[0] : undefined
+  const media = type ? (body as Record<string, { url?: string | null } | null>)[type] : undefined
+  if (!type || !media || typeof media !== 'object') return m
+  let url: string | undefined
+  try {
+    const u = new URL(media.url ?? '')
+    if (u.protocol === 'https:' && MEDIA_HOST.test(u.hostname)) url = media.url!
+  } catch {
+    // no usable url: Baileys falls back to directPath
+  }
+  const rest = { ...media }
+  delete rest.url
+  return { ...m, message: { [type]: { ...rest, ...(url ? { url } : {}) } } } as WAMessage
 }
 
 const QUOTE_CAP = 200

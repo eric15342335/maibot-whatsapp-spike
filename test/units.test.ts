@@ -10,6 +10,7 @@ import { Store } from '../src/store.ts'
 import {
   inboundFrame,
   inboundSegments,
+  downloadTarget,
   inboundType,
   parseOutbound,
   readInbound,
@@ -343,6 +344,38 @@ test('readInbound unwraps animated stickers and file names lose bidirectional co
   assert.ok(r.ok && r.value.media?.kind === 'file' && r.value.media.name === 'sticker')
   const d = readInbound(wa({ documentMessage: { fileName: 'invoice\u202Efdp.exe\u2066x\u200F' } }), 120, NOW_S)
   assert.ok(d.ok && d.value.media?.name === 'invoicefdp.exex')
+})
+
+const doc = (url?: string) =>
+  ({
+    key: { id: 'x' },
+    message: {
+      documentWithCaptionMessage: {
+        message: { documentMessage: { directPath: '/v/t62/x', mediaKey: 'k', ...(url ? { url } : {}) } },
+      },
+    },
+  }) as unknown as WAMessage
+
+test('downloadTarget unwraps the media and keeps its url only on a WhatsApp host', () => {
+  const inner = (url?: string) => (downloadTarget(doc(url)).message as any).documentMessage
+  assert.equal(inner('https://mmg.whatsapp.net/v/t62/x?a=1').url, 'https://mmg.whatsapp.net/v/t62/x?a=1')
+  assert.equal(inner('https://media-hkg4-1.cdn.whatsapp.net/v/x').url, 'https://media-hkg4-1.cdn.whatsapp.net/v/x')
+  for (const bad of [
+    'https://169.254.169.254/latest',
+    'http://mmg.whatsapp.net/x',
+    'https://whatsapp.net.evil.example/x',
+    'https://evilwhatsapp.net/x',
+    'not a url',
+  ])
+    assert.equal(inner(bad).url, undefined, bad)
+  assert.equal(inner().directPath, '/v/t62/x')
+  assert.equal(inner().mediaKey, 'k')
+  assert.equal(downloadTarget(doc()).key.id, 'x')
+  const sticker = {
+    key: {},
+    message: { lottieStickerMessage: { message: { stickerMessage: { directPath: '/s' } } } },
+  } as unknown as WAMessage
+  assert.equal((downloadTarget(sticker).message as any).stickerMessage.directPath, '/s')
 })
 
 test('inboundType names the WhatsApp message type for drop logs without reading its content', () => {
