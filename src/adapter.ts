@@ -453,7 +453,8 @@ export class Adapter {
     if (ev.type !== 'notify') {
       // History and the bot's own sends arrive as append upserts. They are not new messages, so they are not forwarded.
       // The bot's own sends are echoes, not dropped messages, so only the others are counted.
-      const count = ev.messages.filter(m => (m as WAMessage | null)?.key?.fromMe !== true).length
+      // An owner reply delivered offline is also an append with fromMe, so only ids this adapter sent are left out.
+      const count = ev.messages.filter(m => !this.#isOwnSend(m as WAMessage | null)).length
       if (count) this.#log('drop', { reason: 'not-notify', count })
       return
     }
@@ -520,6 +521,17 @@ export class Adapter {
       if (store.isOwnActual(chat, id) || store.seen(id)) continue
       this.#noteManual(chat)
     }
+  }
+
+  /** True if `m` is the echo of a message this adapter sent or reserved an id for. */
+  #isOwnSend(m: WAMessage | null): boolean {
+    const k = m?.key
+    if (k?.fromMe !== true || typeof k.id !== 'string' || !STANZA_ID.test(k.id)) return false
+    const cls = this.#classifyInbound(k, false)
+    if (!cls?.isManualSelf) return false
+    const { store } = this.#o
+    const chat = cls.isGroup ? cls.chatJid : store.canonical(cls.rawPeer)
+    return store.isOwnActual(chat, this.#key(chat, this.#o.account, k.id))
   }
 
   #classifyInbound(

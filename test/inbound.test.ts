@@ -89,9 +89,6 @@ test('every ignored input logs a drop line with its reason: history, DMs, other 
     msg('status', 'status@broadcast', 'status post'),
   ])
   await emit([msg('hist', A, 'history'), msg('hist2', A, 'history')], 'append')
-  // Baileys echoes each bot send as an append upsert. An echo is not a dropped message, so it is not counted.
-  await emit([msg('echo', A, 'reply', { fromMe: true, participant: BOT })], 'append')
-  await emit([msg('echo2', A, 'reply', { fromMe: true, participant: BOT }), msg('hist3', A, 'history')], 'append')
   for (const bad of [null, {}, { type: 'notify' }, { type: 'notify', messages: [null, { key: null }] }]) {
     await a.receive(bad)
   }
@@ -115,7 +112,6 @@ test('every ignored input logs a drop line with its reason: history, DMs, other 
       { event: 'drop', reason: 'bad-time', group: A },
       { event: 'drop', reason: 'status' },
       { event: 'drop', reason: 'not-notify', count: 2 },
-      { event: 'drop', reason: 'not-notify', count: 1 },
       { event: 'drop', reason: 'bad-id' },
       { event: 'drop', reason: 'bad-id' },
     ],

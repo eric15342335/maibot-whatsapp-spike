@@ -128,6 +128,22 @@ test('an echo of an in-flight or confirmed bot-sent message is ignored without t
   assert.equal(wa.sends.length, 1)
 })
 
+test('the append echo of a bot send logs nothing, but an offline owner reply in an append is still counted', async () => {
+  const { a, wa, out, logs } = setup()
+  await out(frame('mai-1', A, T('机器人发的')))
+  assert.equal(wa.sends.length, 1)
+  const echo = msg('OUT1', A, '机器人发的', { fromMe: true, participant: BOT })
+  await a.receive({ type: 'append', messages: [echo] })
+  const offline = msg('offline1', A, '主人离线时回复', { fromMe: true, participant: BOT })
+  const malformed = [null, { key: null }, { key: { fromMe: 'true', id: 'OUT1', remoteJid: A } }]
+  await a.receive({ type: 'append', messages: [echo, offline, ...malformed] })
+  assert.deepEqual(
+    logs.filter(l => l.reason === 'not-notify'),
+    [{ event: 'drop', reason: 'not-notify', count: 4 }],
+  )
+  assert.ok(!JSON.stringify(logs).includes('主人离线时回复'), 'no message text in logs')
+})
+
 test('quotes of a manual fromMe message round-trip by its wa1 id in both directions', async () => {
   const { mai, wa, emit, out } = setup()
   await emit([msg('man1', A, '主人先说', { fromMe: true, participant: BOT })])
