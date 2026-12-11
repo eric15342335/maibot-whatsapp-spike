@@ -379,7 +379,8 @@ test('live: account restriction pauses sends until lifted', async () => {
 })
 
 test('live: shutdown sends queued replies before closing WhatsApp', async () => {
-  const L = await startLive({ drainMs: 5000 })
+  // The shortest allowed pacing keeps the wait for the second reply short.
+  const L = await startLive({ drainMs: 5000, env: { WA_SEND_MIN_INTERVAL_MS: '500' } })
   const s = L.socks[0]!
   await upd(s, { connection: 'open' })
   const order: string[] = []
