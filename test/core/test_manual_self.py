@@ -31,6 +31,7 @@ from src.maisaka.builtin_tool.context import PostProcessedReplyMessage
 from src.maisaka.context.messages import SessionBackedMessage
 from src.maisaka.quote import ReplyQuoteCounter
 from src.maisaka.runtime import MaisakaHeartFlowChatting, PlannerInterruptController
+from src.maisaka.scenes.group.scheduling import GroupTurnScheduler
 from src.platform_io.route_key_factory import RouteKeyFactory
 from src.services import send_service
 
@@ -38,6 +39,7 @@ BOT = "900@s.whatsapp.net"
 HUMAN_LID = "321@lid"
 A = "120363000001@g.us"
 ROOT = Path(__file__).resolve().parents[2]
+MANUAL_SELF_METHOD = "record_manual_self_message"
 
 
 def manual_frames() -> list[dict[str, Any]]:
@@ -234,6 +236,8 @@ async def test_record_manual_self_resolves_wait_flushes_pending_and_uses_real_hi
         _cancel_deferred_message_turn_task=lambda: calls.append("cancel_deferred"),
         _mark_message_turn_unscheduled=lambda: calls.append("unschedule"),
         _enter_stop_state=enter_stop,
+        _message_turn_scheduler=SimpleNamespace(close=lambda: None, consume_silence_trigger=lambda: False),
+        _last_message_received_at=0.0,
     )
     rt.append_sent_message_to_chat_history = MethodType(
         MaisakaHeartFlowChatting.append_sent_message_to_chat_history, rt
@@ -250,6 +254,60 @@ async def test_record_manual_self_resolves_wait_flushes_pending_and_uses_real_hi
     assert interrupt_flag.is_set()
     assert rt._agent_state == "stop"  # pylint: disable=protected-access
     assert calls == ["wait_done:True", "debouncer", "clear_forced", "cancel_deferred", "unschedule", "stop_wait"]
+
+
+@pytest.mark.asyncio
+async def test_a_manual_message_cancels_a_pending_group_silence_wake() -> None:
+    """f24's group scheduler can wake a planner turn when the chat goes quiet. After the owner answered, neither the
+    armed silence check nor an already accepted silence wake may start a turn for that batch."""
+    grp_frame, _ = manual_frames()
+    manual_msg = to_session(grp_frame)
+    manual_msg.session_id = "s-grp"
+    manual_msg.processed_plain_text = "我亲自回复群里"
+    rt: Any = SimpleNamespace(
+        session_id="s-grp",
+        log_prefix="[test]",
+        _running=True,
+        _STATE_WAIT="wait",
+        _STATE_RUNNING="running",
+        _focus_group=None,
+        _message_ingest_lock=asyncio.Lock(),
+        _manual_self_seq=0,
+        message_cache=[],
+        _last_processed_index=0,
+        _chat_history=[],
+        _quote_counter=ReplyQuoteCounter("s-grp"),
+        _agent_state="stop",
+        _message_turn_scheduled=False,
+        _last_message_received_at=1_700_000_000.0,
+        _planner_interrupt=PlannerInterruptController(),
+        _fixed_message_debouncer=SimpleNamespace(consume=lambda: None),
+        _has_pending_wait_tool_call=lambda: False,
+        _is_focus_mode_active_for_current_chat=lambda: False,
+        _is_reply_frequency_silent=lambda: False,
+        _schedule_sent_image_recognition=lambda _m: None,
+        _emit_monitor_message_sent=lambda **_kw: None,
+        _clear_forced_turn_state=lambda: None,
+        _cancel_deferred_message_turn_task=lambda: None,
+        _mark_message_turn_unscheduled=lambda: None,
+    )
+    rt.append_sent_message_to_chat_history = MethodType(
+        MaisakaHeartFlowChatting.append_sent_message_to_chat_history, rt
+    )
+    scheduler = GroupTurnScheduler(rt)
+    rt._message_turn_scheduler = scheduler  # pylint: disable=protected-access
+    silence = asyncio.create_task(asyncio.sleep(3600))
+    scheduler._silence_task = silence  # pylint: disable=protected-access
+    scheduler._silence_triggered = True  # pylint: disable=protected-access
+
+    record_fn = getattr(MaisakaHeartFlowChatting, MANUAL_SELF_METHOD)  # added by the patch, unknown to mypy
+    await record_fn(rt, manual_msg)
+    await asyncio.sleep(0)
+
+    assert silence.cancelled()
+    assert not scheduler.consume_silence_trigger(), "the reasoning loop would start a turn for the answered batch"
+    scheduler._arm_silence_check()  # pylint: disable=protected-access
+    assert scheduler._silence_task is None, "the answered batch must not arm a new silence check"  # pylint: disable=protected-access
 
 
 def _reply_stub_setup(
@@ -311,7 +369,7 @@ async def test_reply_tool_aborts_on_takeover_before_entry_or_mid_generation(
         _reasoning_engine=SimpleNamespace(_turn_manual_self_seq=0),
         chat_stream=SimpleNamespace(platform="whatsapp", is_group_session=True, group_id=A, user_id="u"),
         _chat_history=[backed],
-        build_retro_reply_history=None,
+        build_reply_history=None,
         find_source_message_by_id=lambda mid: user_msg if mid == user_msg.message_id else None,
         record_planner_reply=lambda: None,
         _update_stage_status=lambda *_: None,
@@ -331,7 +389,7 @@ async def test_reply_tool_aborts_on_takeover_before_entry_or_mid_generation(
     # Case 1: takeover happens while Replyer is generating.
     outcome: Any = await reply._execute_reply(  # pylint: disable=protected-access
         ctx,
-        {"msg_id": user_msg.message_id, "reply_reference": "test"},
+        {"msg_id": user_msg.message_id, "chat_anlyze": "test"},
         call_id="c1",
         bot_user_id=BOT,
         start_attachment_resolution=unused,
@@ -345,7 +403,7 @@ async def test_reply_tool_aborts_on_takeover_before_entry_or_mid_generation(
     ctx.post_process_reply_message_items_async = rt._post_process  # pylint: disable=protected-access
     outcome2: Any = await reply._execute_reply(  # pylint: disable=protected-access
         ctx,
-        {"msg_id": user_msg.message_id, "reply_reference": "test"},
+        {"msg_id": user_msg.message_id, "chat_anlyze": "test"},
         call_id="c2",
         bot_user_id=BOT,
         start_attachment_resolution=unused,
@@ -363,7 +421,7 @@ def test_maibot_patches_script_is_idempotent_on_target_tree(tmp_path: Path) -> N
     spec.loader.exec_module(mod)
 
     src_root = Path(os.environ.get("MAIBOT_ROOT", "/opt/MaiBot"))
-    targets = [mod.REPLY, mod.BOT, mod.PROCESSOR, mod.RUNTIME, mod.ENGINE, mod.COMPAT, mod.SEND, mod.SENDER, mod.FILES]
+    targets = [mod.REPLY, mod.BOT, mod.PROCESSOR, mod.RUNTIME, mod.ENGINE, mod.SEND, mod.SENDER, mod.FILES]
     for rel in targets:
         dst = tmp_path / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -384,7 +442,7 @@ def test_a_late_patch_mismatch_leaves_every_file_untouched(tmp_path: Path) -> No
     spec.loader.exec_module(mod)
 
     src_root = Path(os.environ.get("MAIBOT_ROOT", "/opt/MaiBot"))
-    targets = [mod.REPLY, mod.BOT, mod.PROCESSOR, mod.RUNTIME, mod.ENGINE, mod.COMPAT, mod.SEND, mod.SENDER, mod.FILES]
+    targets = [mod.REPLY, mod.BOT, mod.PROCESSOR, mod.RUNTIME, mod.ENGINE, mod.SEND, mod.SENDER, mod.FILES]
     for rel in targets:
         dst = tmp_path / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -400,3 +458,29 @@ def test_a_late_patch_mismatch_leaves_every_file_untouched(tmp_path: Path) -> No
         mod.patch(tmp_path)
     after = {rel: (tmp_path / rel).read_bytes() for rel in targets}
     assert after == before, "no file may change when any block fails to match"
+
+
+def test_a_duplicated_replacement_block_is_not_already_patched(tmp_path: Path) -> None:
+    """A tree that holds a replacement block twice is not a clean patched tree: the script stops without writing."""
+    spec = importlib.util.spec_from_file_location("maibot_patches_dup", ROOT / "deploy" / "maibot_patches.py")
+    assert spec is not None
+    assert spec.loader is not None
+    mod: Any = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    src_root = Path(os.environ.get("MAIBOT_ROOT", "/opt/MaiBot"))
+    targets = [mod.REPLY, mod.BOT, mod.PROCESSOR, mod.RUNTIME, mod.ENGINE, mod.SEND, mod.SENDER, mod.FILES]
+    for rel in targets:
+        dst = tmp_path / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src_root / rel, dst)
+    send_file = tmp_path / mod.SEND
+    send_text = send_file.read_text(encoding="utf-8")
+    assert send_text.count(mod.OWN_TEXT_NEW) == 1
+    send_file.write_text(send_text.replace(mod.OWN_TEXT_NEW, mod.OWN_TEXT_NEW * 2), encoding="utf-8")
+
+    before = {rel: (tmp_path / rel).read_bytes() for rel in targets}
+    with pytest.raises(SystemExit, match="partially patched"):
+        mod.patch(tmp_path)
+    after = {rel: (tmp_path / rel).read_bytes() for rel in targets}
+    assert after == before

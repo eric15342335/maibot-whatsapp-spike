@@ -189,6 +189,8 @@ def test_wa_sh_build_forwards_proxy_arg_names_without_credential_values(tmp_path
     assert len(raw_builds) == 1
     assert len(compose_builds) == 1
     assert "--add-host=host.docker.internal:host-gateway" in raw_builds[0]
+    assert "--build-arg USE_OFFICIAL_NPM_REGISTRY=1" in raw_builds[0]
+    assert "USE_OFFICIAL_NPM_REGISTRY" not in compose_builds[0]
     for cmd in (raw_builds[0], compose_builds[0]):
         assert "--build-arg HTTPS_PROXY" in cmd
         assert "--build-arg HTTP_PROXY" in cmd

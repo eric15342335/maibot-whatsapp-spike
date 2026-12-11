@@ -4,7 +4,7 @@ name: maibot-wa
 
 services:
   maibot:
-    image: maibot-core:03347c9-wa # the pinned MaiBot commit (MAIBOT_COMMIT in deploy/wa.sh) plus deploy/maibot_patches.py
+    image: maibot-core:f24e0f9-wa # the pinned MaiBot commit (MAIBOT_COMMIT in deploy/wa.sh) plus deploy/maibot_patches.py
     build:
       context: .
       dockerfile: Dockerfile.maibot

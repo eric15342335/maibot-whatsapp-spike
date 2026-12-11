@@ -85,6 +85,7 @@ async def outbound(
         scope=None,
         group_id=GROUP,
         group_name="测试群A",
+        is_group_session=True,
         user_id="",
         context=None,
         session_id=SID,

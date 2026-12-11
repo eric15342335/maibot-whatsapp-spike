@@ -22,7 +22,7 @@ On Git Bash for Windows, set `MSYS_NO_PATHCONV=1` and use `$(pwd -W)` instead of
 
 ## More checks
 
-The core gate, gateway tests and Python lint need the core image first:
+The core gate, MaiBot's tests and Python lint need the core image first:
 
 ```bash
 docker build -f Dockerfile.core -t maibot-wa-core .
@@ -31,7 +31,7 @@ docker build -f Dockerfile.core -t maibot-wa-core .
 | Check | Time | Command |
 | --- | --- | --- |
 | Core gate: tests the adapter against MaiBot's real routing and send code | 1 minute | `docker run --rm -v "$PWD:/work" -v mwa-node-modules:/work/node_modules maibot-wa-core python -m pytest -q test/core` |
-| MaiBot's own gateway tests | 1 minute | `docker run --rm maibot-wa-core sh -c 'cd /opt/MaiBot && python -m pytest -q pytests/host/test_maim_gateway.py'` |
+| MaiBot's own tests for the patched code (routing, Maisaka, send) | 1 minute | `docker run --rm -v "$PWD:/work" maibot-wa-core sh -c 'python /work/deploy/maibot_patches.py /opt/MaiBot && cd /opt/MaiBot && python -m pytest -q pytests/platform_io pytests/maisaka pytests/services'` |
 | Python lint | 1 minute | `docker run --rm -v "$PWD:/work" maibot-wa-core sh -c 'ruff check test deploy && ruff format --check test deploy && mypy test deploy && pylint test && pyscn check test'` |
 | Mutation testing (report in `logs/`) | 5 to 30 minutes | `docker run --rm -v "$PWD:/work" -v mwa-node-modules:/work/node_modules maibot-wa-test bun run mutate` |
 

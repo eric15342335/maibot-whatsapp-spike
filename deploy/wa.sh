@@ -5,8 +5,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export MSYS_NO_PATHCONV=1
 
-MAIBOT_COMMIT=03347c9b8f6fa2208e763da3cd4713db22af87bf
-MAIBOT_IMAGE=maibot-core:03347c9
+MAIBOT_COMMIT=f24e0f976a035f1449aee5fb6f55aa8b9332bf3d
+MAIBOT_IMAGE=maibot-core:f24e0f9
 MAIBOT_REPO=https://github.com/Mai-with-u/MaiBot.git
 
 die() { echo "error: $*" >&2; exit 1; }
@@ -129,6 +129,8 @@ cmd_build() {
     done
     [[ $ok ]] || die "could not clone $MAIBOT_REPO"
     local extra_build_args=(${build_args[@]+"${build_args[@]}"})
+    # MaiBot's WebUI build stage defaults to Chinese npm mirrors; use the official registry instead.
+    extra_build_args+=(--build-arg USE_OFFICIAL_NPM_REGISTRY=1)
     if use_linux_override; then extra_build_args+=(--add-host=host.docker.internal:host-gateway); fi
     # autocrlf off: CRLF in docker-entrypoint.sh breaks the container on Windows checkouts.
     git -C "$tmp/src" -c core.autocrlf=false archive --format=tar "$MAIBOT_COMMIT" | docker build -q ${extra_build_args[@]+"${extra_build_args[@]}"} -t "$MAIBOT_IMAGE" -

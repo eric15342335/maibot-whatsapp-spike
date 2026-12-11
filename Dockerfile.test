@@ -11,7 +11,7 @@ COPY --from=uv /uv /usr/local/bin/uv
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates procps \
  && rm -rf /var/lib/apt/lists/*
 
-ARG MAIBOT_COMMIT=03347c9b8f6fa2208e763da3cd4713db22af87bf
+ARG MAIBOT_COMMIT=f24e0f976a035f1449aee5fb6f55aa8b9332bf3d
 RUN git clone -q https://github.com/Mai-with-u/MaiBot.git /opt/MaiBot \
  && git -C /opt/MaiBot checkout -q "$MAIBOT_COMMIT"
 

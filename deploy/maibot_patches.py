@@ -6,10 +6,11 @@ was. Running it twice on a fully patched tree is safe and idempotent.
 
 Patch 1, reply fallback and takeover guard:
 - The planner model sometimes calls `reply` with a msg_id that is not in its context (made-up aliases such as
-  `m4jqqga`, or `待定`, `last`, or nothing). MaiBot then fails the call with "未找到要回复的目标消息" and the reply is
-  lost or delayed. With this patch the reply goes to the newest user message in the chat instead. In a private chat
-  that is always the right message. In a group it may quote the wrong one, so in a group the fallback reply goes out
-  without a quote (the text is still sent). Focus mode keeps the original failure, and notifications are never targets.
+  `m4jqqga`, `待定` or `last`). MaiBot then fails the call with "未找到要回复的目标消息" and the reply is lost or
+  delayed. With this patch the reply goes to the newest user message in the chat instead. In a private chat that is
+  always the right message. In a group it may quote the wrong one, so in a group the fallback reply goes out without a
+  quote (the text is still sent). Focus mode keeps the original failure, and notifications are never targets. An empty
+  msg_id and an id of internal context keep upstream's reply without a target (patch 7 guards the empty one).
 - Tracks a per-session `_manual_self_seq` counter across the full planner turn (`reasoning_engine.py`) and reply send
   loop (`reply.py`). If the account owner manually sends a message from the bot's WhatsApp account at any point between
   turn start and final segment send, the turn stops and stale replies abort before sending.
@@ -20,16 +21,14 @@ Patch 2, manual self-message ingestion (`bot.py`, `heartflow_message_processor.p
   database, and appended to Maisaka's live history as `guided_reply` without scheduling a bot reply turn.
 - Any pending `wait` tool call is cleanly resolved before appending history, pending user messages in `message_cache`
   move into history chronologically before the manual message, Focus-mode pending entries/waits for that chat are
-  cleared, and in-flight planner requests are interrupted.
+  cleared, and in-flight planner requests are interrupted. The group scheduler's silence check is cancelled, a silence
+  wake it already accepted is dropped, and the answered batch counts as handled, so no turn starts for it.
+- The Focus-mode parts are best effort under f24, where Focus entries carry `session_ids`; Focus mode is off in this
+  deployment.
+- Patch 2 does not resolve MaiBot identity aliases for the private peer; no aliases are configured in this deployment.
 
-Patch 3, private-network image embeddings (`openai_compat.py`): By default, MaiBot sends image bytes to an embedding
-provider only over HTTPS, or over plain HTTP to `localhost` or a loopback IP address. In this deployment, the embedding
-server runs on the Docker host at a private address (`172.17.0.1`), which the maibot container cannot reach over
-loopback. This patch allows plain HTTP to any IP address that Python's `ipaddress` module treats as private: loopback,
-the private IPv4 ranges (10.0.0.0/8, 172.16.0.0/12, and 192.168.0.0/16), link-local addresses, IPv6 unique local
-addresses, and a few reserved ranges. Hostnames other than `localhost` and public IP addresses still require HTTPS.
-As a result, a provider base URL set in the WebUI can send unencrypted images to any machine on the host's private
-networks or Docker bridges, and anyone who can monitor those networks can read them.
+Patch 3 was removed: upstream 9f2e10926 covers it. MaiBot now allows plain HTTP image embeddings to loopback, private
+and link-local addresses, which includes the embedding server on the Docker host at `172.17.0.1`.
 
 Patch 4, typing time (`send_service.py`): MaiBot waits as if typing before each send, timed on the message's plain text,
 which includes the full text of a quoted message. A one-character reply to a long message waited many seconds. The wait
@@ -56,12 +55,18 @@ text (or `[回复消息]`) in front of the bot's own words, so the bot's history
 stored plain text of an outbound message now leaves the quote out. The quote itself is still sent.
 
 Patch 7, reply anchoring (`reply.py`, inside patch 1's blocks so the script stays idempotent): The planner often calls
-`reply` with an empty msg_id. Patch 1's fallback then replied to the newest user message even when the bot had already
-answered it, and in a group without a quote, so MaiBot's duplicate check missed it. The fallback now gives up when a
-bot reply newer than the newest user message quotes that message or quotes nothing (a group fallback reply, a private
-reply), so the model gets the original failure and retries with a msg_id. A newer reply that quotes another message
-does not block it. The reply tool spec also asks for a non-empty msg_id. The fallback warning names the message it
-chose by its stanza id only, because the full message key holds phone numbers.
+`reply` with an empty msg_id. Since upstream 5ae38c000 that sends a reply without a target and without a quote, which
+MaiBot's duplicate check cannot see, so the bot could answer the same message twice. The anchor is the newest user
+message or the newest internal task with an id (a plugin proactive task, a subagent result), whichever is newer. It
+counts as answered when a newer bot reply quotes it or quotes nothing (a reply without a quote, a private reply, a
+manual message from the account owner). A newer reply that quotes another message does not count. An empty msg_id is
+refused while the anchor is answered; otherwise it keeps upstream's reply without a target. The anchor's own id is
+refused too when only unquoted replies answer it, because upstream's duplicate reminder looks for a quote. The refusal
+says the newest message is answered and the bot should not reply until a new message arrives, so it does not invite a
+retry with an id. Patch 1's fallback uses the same rule: it replies only
+to an unanswered newest user message, and fails when the anchor is answered or is an internal task. The reply tool
+spec stays upstream's, which documents an empty msg_id as a message to the chat. The fallback warning names the
+message it chose by its stanza id only, because the full message key holds phone numbers.
 
 Patch 8, outbound file bytes (`uni_message_sender.py`, `files/service.py`): MaiBot sends a file as a `file_ref` with
 its name, size and type, which the adapter cannot fetch, so the adapter dropped the frame while MaiBot reported it
@@ -85,8 +90,6 @@ BOT = "src/chat/message_receive/bot.py"
 PROCESSOR = "src/chat/heart_flow/heartflow_message_processor.py"
 RUNTIME = "src/maisaka/runtime.py"
 ENGINE = "src/maisaka/reasoning_engine.py"
-COMPAT = "src/llm_models/openai_compat.py"
-EMBED_MARKER = "WA adapter patch: private-network image embeddings"
 SEND = "src/services/send_service.py"
 TYPING_MARKER = "WA adapter patch: typing time from own text"
 SANITIZE_MARKER = "WA adapter patch: reply sanitizer"
@@ -325,14 +328,6 @@ TYPING_NEW = f"""        typed_text = "".join(c.text for c in components if isin
             input_string=typed_text or message.processed_plain_text or "",
 """
 
-TRANSPORT_OLD = """        if address is not None and address.is_loopback:
-            return
-"""
-TRANSPORT_NEW = """        # WA adapter patch: private-network image embeddings
-        if address is not None and address.is_private:
-            return
-"""
-
 REPLY_START_OLD = """    invocation_arguments = deepcopy(arguments)
 """
 
@@ -341,59 +336,54 @@ REPLY_START_NEW = f"""    _wa_engine = getattr(tool_ctx.runtime, "_reasoning_eng
     invocation_arguments = deepcopy(arguments)
 """
 
-LOOKUP_OLD = """    if not target_message_id:
-        return tool_ctx.build_failure_result(
-            "reply",
-            "reply 工具需要提供有效的 `msg_id` 参数。",
-        )
-
-    if target_message is None:
+LOOKUP_OLD = """    if target_message is not None:
+        if target_message.message_id != target_message_id:
+            raise ValueError("回复快照的消息 ID 与回复参数不一致")
+    elif target_message_id:
         target_message = tool_ctx.runtime.find_source_message_by_id(target_message_id)
-    elif target_message.message_id != target_message_id:
-        raise ValueError("回复快照的消息 ID 与回复参数不一致")
-    if target_message is None:
-        return tool_ctx.build_failure_result(
-            "reply",
-            f"未找到要回复的目标消息，msg_id={to_display_message_id(target_message_id)}",
-        )
+        if target_message is None:
+            # 内部上下文可作为发言缘由，但不是可引用的真实聊天消息。
+            if any(
+                isinstance(message, InternalContextMessage) and message.message_id == target_message_id
+                for message in tool_ctx.runtime._chat_history
+            ):
+                target_message_id = ""
+            else:
+                return tool_ctx.build_failure_result(
+                    "reply",
+                    f"未找到要回复的目标消息，msg_id={to_display_message_id(target_message_id)}",
+                )
+    invocation_arguments["msg_id"] = target_message_id
 """
 
 LOOKUP_NEW = f"""    fallback_without_quote = False  # {MARKER}
-    if target_message is None:
-        target_message = _resolve_reply_target(tool_ctx.runtime, target_message_id)  # {MARKER}
-        if target_message is not None and target_message.message_id != target_message_id:
-            logger.warning(
-                f"{{tool_ctx.runtime.log_prefix}} reply 的 msg_id 不在上下文中，改为回复最新的用户消息: "
-                f"msg_id={{to_display_message_id(target_message_id)!r}} target={{target_message.message_id.rsplit('|', 1)[-1]}}"
-            )
-            target_message_id = target_message.message_id
-            invocation_arguments["msg_id"] = target_message_id
-            fallback_without_quote = bool(tool_ctx.runtime.chat_stream.is_group_session)
-    elif target_message.message_id != target_message_id:
-        raise ValueError("回复快照的消息 ID 与回复参数不一致")
-    if target_message is None:
-        if not target_message_id:
-            return tool_ctx.build_failure_result(
-                "reply",
-                "reply 工具需要提供有效的 `msg_id` 参数。",
-            )
-        return tool_ctx.build_failure_result(
-            "reply",
-            f"未找到要回复的目标消息，msg_id={{to_display_message_id(target_message_id)}}",
-        )
-"""
-
-MSG_ID_SPEC_OLD = """        "msg_id": {
-            "type": "string",
-            "description": "要回复的消息msg_id。",
-        },
-"""
-
-MSG_ID_SPEC_NEW = """        "msg_id": {
-            "type": "string",
-            "minLength": 1,
-            "description": "要回复的消息msg_id。",
-        },
+    if target_message is not None:
+        if target_message.message_id != target_message_id:
+            raise ValueError("回复快照的消息 ID 与回复参数不一致")
+    elif _wa_already_answered(tool_ctx.runtime, target_message_id):  # {MARKER}
+        return tool_ctx.build_failure_result("reply", "最新的消息已经回复过了。在出现新消息之前，不要再回复。")
+    elif target_message_id:
+        target_message = tool_ctx.runtime.find_source_message_by_id(target_message_id)
+        if target_message is None:
+            # 内部上下文可作为发言缘由，但不是可引用的真实聊天消息。
+            if any(
+                isinstance(message, InternalContextMessage) and message.message_id == target_message_id
+                for message in tool_ctx.runtime._chat_history
+            ):
+                target_message_id = ""
+            elif (target_message := _resolve_reply_target(tool_ctx.runtime)) is not None:  # {MARKER}
+                logger.warning(
+                    f"{{tool_ctx.runtime.log_prefix}} reply 的 msg_id 不在上下文中，改为回复最新的用户消息: "
+                    f"msg_id={{to_display_message_id(target_message_id)!r}} target={{target_message.message_id.rsplit('|', 1)[-1]}}"
+                )
+                target_message_id = target_message.message_id
+                fallback_without_quote = bool(tool_ctx.runtime.chat_stream.is_group_session)
+            else:
+                return tool_ctx.build_failure_result(
+                    "reply",
+                    f"未找到要回复的目标消息，msg_id={{to_display_message_id(target_message_id)}}",
+                )
+    invocation_arguments["msg_id"] = target_message_id
 """
 
 QUOTE_OLD = """    set_quote, quote_probability = await _resolve_reply_quote(tool_ctx, first_text, target_message, bot_user_id)
@@ -422,22 +412,15 @@ REPLY_SEND_LOOP_NEW = f"""            for index, reply_item in enumerate(reply_i
 
 HELPER_ANCHOR = "async def handle_tool(\n"
 
-HELPER = f'''def _resolve_reply_target(runtime: Any, target_message_id: str) -> Optional[SessionMessage]:
-    """{MARKER}. The message with this id, else the newest user message in the chat, else None.
+HELPER = f'''def _wa_reply_anchor(runtime: Any) -> tuple[Optional[LLMContextMessage], bool, bool]:
+    """{MARKER}. The newest message the bot may answer, whether it is answered, and whether a reply quotes it.
 
-    No fallback in Focus mode: there one planner sees several chats, and an id from another chat must not turn into
-    a reply in this one. Notifications are skipped, as the planner itself skips them as reply targets. No fallback
-    either once a bot reply newer than the newest user message quotes it or quotes nothing: that message may already be
-    answered, so the model gets the original failure and picks a msg_id itself. A newer reply that quotes another
-    message does not count.
+    The anchor is the newest user message or the newest internal task with an id (a plugin proactive task, a subagent
+    result), whichever is newer. Notifications are skipped, as the planner itself skips them as reply targets. A bot
+    reply newer than the anchor answers it when it quotes the anchor or quotes nothing (a reply without a target, a
+    private reply, a manual message from the account owner). A newer reply that quotes another message does not count.
     """
 
-    if target_message_id:
-        found = runtime.find_source_message_by_id(target_message_id)
-        if found is not None:
-            return found
-    if getattr(runtime, "_focus_group", None) is not None:
-        return None
     newer_quotes: list[list[str]] = []
     for history_message in reversed(runtime._chat_history):
         if isinstance(history_message, SessionBackedMessage) and history_message.source_kind == "guided_reply":
@@ -448,10 +431,39 @@ HELPER = f'''def _resolve_reply_target(runtime: Any, target_message_id: str) -> 
             and history_message.source_kind == "user"
             and history_message.message_id
             and not history_message.original_message.is_notify
-        ):
-            if any(not quotes or history_message.message_id in quotes for quotes in newer_quotes):
-                return None
-            return history_message.original_message
+        ) or (type(history_message) is InternalContextMessage and history_message.message_id):
+            quoted = any(history_message.message_id in quotes for quotes in newer_quotes)
+            return history_message, quoted or any(not quotes for quotes in newer_quotes), quoted
+    return None, False, False
+
+
+def _wa_already_answered(runtime: Any, target_message_id: str) -> bool:
+    """{MARKER}. Whether a reply with this msg_id would answer the anchor again.
+
+    An empty msg_id is refused once the anchor is answered. So is the anchor's own id when only unquoted replies
+    answer it, because upstream's duplicate reminder looks for a quote and would miss them. A reply that quotes the
+    anchor keeps upstream's path, which reminds the replyer of what it already said.
+    """
+
+    anchor, answered, quoted = _wa_reply_anchor(runtime)
+    if not target_message_id:
+        return answered
+    return anchor is not None and anchor.message_id == target_message_id and answered and not quoted
+
+
+def _resolve_reply_target(runtime: Any) -> Optional[SessionMessage]:
+    """{MARKER}. For an unknown msg_id: the newest user message while it is unanswered.
+
+    No fallback in Focus mode: there one planner sees several chats, and an id from another chat must not turn into
+    a reply in this one. No fallback either when the anchor is already answered or is an internal task, so the model
+    gets the original failure and picks a msg_id itself.
+    """
+
+    if getattr(runtime, "_focus_group", None) is not None:
+        return None
+    anchor, answered, _quoted = _wa_reply_anchor(runtime)
+    if isinstance(anchor, SessionBackedMessage) and not answered:
+        return anchor.original_message
     return None
 
 
@@ -580,6 +592,12 @@ RUNTIME_METHOD = f'''    async def record_manual_self_message(self, message: Ses
             self._clear_forced_turn_state()
             self._cancel_deferred_message_turn_task()
             self._mark_message_turn_unscheduled()
+            # The group scheduler's silence check, armed or already accepted, must not wake a turn for this batch.
+            scheduler = self._message_turn_scheduler
+            scheduler.close()
+            scheduler.consume_silence_trigger()
+            if hasattr(scheduler, "_silence_handled_at"):
+                scheduler._silence_handled_at = max(scheduler._silence_handled_at, self._last_message_received_at)
             if self._agent_state == self._STATE_WAIT:
                 self._enter_stop_state()
             if self._focus_group is not None:
@@ -598,17 +616,17 @@ RUNTIME_METHOD = f'''    async def record_manual_self_message(self, message: Ses
 
 '''
 
-ENGINE_TURN_START_OLD = """                    round_index = 0
+ENGINE_TURN_START_OLD = """                    self._turn_has_visible_reply = False
                     while round_index < self._runtime._max_internal_rounds:
 """
 
-ENGINE_TURN_START_NEW = f"""                    self._turn_manual_self_seq = getattr(self._runtime, "_manual_self_seq", 0)  # {SELF_MARKER}
-                    round_index = 0
+ENGINE_TURN_START_NEW = f"""                    self._turn_has_visible_reply = False
+                    self._turn_manual_self_seq = getattr(self._runtime, "_manual_self_seq", 0)  # {SELF_MARKER}
                     while round_index < self._runtime._max_internal_rounds:
 """
 
 ENGINE_AFTER_PLANNER_OLD = """                            should_break_after_action = await self._handle_planner_response_actions(
-                                response=state.response,
+                                response=planner_response,
                                 cycle_detail=cycle_detail,
                                 state=state,
                                 planner_extra_lines=state.planner_extra_lines,
@@ -621,7 +639,7 @@ ENGINE_AFTER_PLANNER_NEW = f"""                            if getattr(self._runt
                                 state.cycle_end = CycleEnd("manual_self_takeover", "账号持有人已手动发送消息，取消本轮规划。")
                                 break
                             should_break_after_action = await self._handle_planner_response_actions(
-                                response=state.response,
+                                response=planner_response,
                                 cycle_detail=cycle_detail,
                                 state=state,
                                 planner_extra_lines=state.planner_extra_lines,
@@ -635,7 +653,7 @@ def _apply_blocks(
     texts: dict[Path, str], path: Path, rel: str, marker: str, replacements: list[tuple[str, str, str]]
 ) -> None:
     text = texts[path] if path in texts else path.read_text(encoding="utf-8")
-    all_applied = all(new in text for _old, new, _name in replacements)
+    all_applied = all(text.count(new) == 1 for _old, new, _name in replacements)
     if all_applied:
         print(f"{rel}: already patched ({marker})")
         return
@@ -661,7 +679,6 @@ def patch(root: Path) -> None:
             (LOOKUP_OLD, LOOKUP_NEW, "lookup"),
             (QUOTE_OLD, QUOTE_NEW, "quote"),
             (HELPER_ANCHOR, HELPER + HELPER_ANCHOR, "handle_tool"),
-            (MSG_ID_SPEC_OLD, MSG_ID_SPEC_NEW, "msg_id_spec"),
         ],
     )
     _apply_blocks(
@@ -708,7 +725,6 @@ def patch(root: Path) -> None:
             (ENGINE_AFTER_PLANNER_OLD, ENGINE_AFTER_PLANNER_NEW, "engine_after_planner"),
         ],
     )
-    _apply_blocks(texts, root / COMPAT, COMPAT, EMBED_MARKER, [(TRANSPORT_OLD, TRANSPORT_NEW, "image_transport")])
     _apply_blocks(texts, root / SEND, SEND, TYPING_MARKER, [(TYPING_OLD, TYPING_NEW, "typing_time")])
     _apply_blocks(
         texts,
