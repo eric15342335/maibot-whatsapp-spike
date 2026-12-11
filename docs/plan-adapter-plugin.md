@@ -1,6 +1,6 @@
 # Plan: run the WhatsApp adapter as a MaiBot adapter plugin
 
-Status: proposal, not started. Written 2026-12-12 against MaiBot dev f24e0f976 (host 1.4.10, plugin SDK 2.24.0). Revised the same day after one review round (GPT-6.2 Sol xhigh and Opus 5.5); the review log is at the end.
+Status: in progress (phase 0 done, phases 1 to 4 being built). Written 2026-12-12 against MaiBot dev f24e0f976 (host 1.4.10, plugin SDK 2.24.0). Revised the same day after one review round (GPT-6.2 Sol xhigh and Opus 5.5); the review log is at the end.
 
 ## Why
 
@@ -92,7 +92,8 @@ The core rule: **report failure only when the adapter guarantees the message wil
 | Situation | Adapter result | Gateway result |
 | --- | --- | --- |
 | Baileys confirmed the send | `sent` + stanza key | success; stanza key in `metadata` |
-| Refused before reaching Baileys: takeover, queue full, rate cap, stale, invalid file, deadline passed, WhatsApp not open | `refused` + reason code | failure with that code |
+| Refused by policy or pacing: takeover, kill switch, restriction, rate cap, queue full, duplicate, stale | `refused` + reason code | success with `metadata.wa_refused`, as legacy mode counted these as sent |
+| Refused for any other reason: invalid content, deadline passed, WhatsApp not open, bridge down, cancelled | `refused` + reason code | failure with that code |
 | Handed to Baileys, no confirmation (timeout, socket drop) | `unknown` | success with `metadata.uncertain = true`, logged (same as today's "written = sent") |
 | No result by deadline + grace | none | success, uncertain, logged |
 
@@ -100,7 +101,7 @@ How deadlines and bridge loss are handled:
 
 - **One deadline.** The plugin sets a deadline below the decorator's `timeout_ms`. That deadline covers file fetch, queue wait, pacing and the send. The adapter checks it immediately before every Baileys call, including its one retry. After the deadline the adapter will not send, so a late post after a reported failure cannot happen.
 - **Bridge loss.** Pending sends survive a reconnect to the same plugin instance; results are reported on the new socket. If the new `hello` answer shows a different instance id (plugin reload or restart), the adapter drops every send not yet handed to Baileys.
-- **Reply loop.** The reply tool stops sending later segments after a failure. That is acceptable for `refused`. Patch 1 treats the `takeover` reason as "already answered" so the planner does not retry it.
+- **Reply loop.** The reply tool stops sending later segments after a failure, and it never sees the error text (spike, `send_service.py:1026`). Policy refusals are therefore reported as sent, so the planner does not retry a takeover or a rate cap, and patch 1 needs no change.
 - **Latency.** The planner now waits for adapter pacing on each segment. Measure the delay in the rehearsal and set `timeout_ms` from it.
 
 ### Message ids
@@ -212,12 +213,28 @@ Later, optional: hand inbound files to MaiBot by reference (`adapter.files.resol
   - **Send outcomes.** The outcome table is the main defence against duplicate replies. If MaiBot changes how a failed send is handled, revisit it.
   - **Inbound loss window.** It stays as wide as today (at-most-once).
 
-## Decisions for the owner
+## Decisions (owner, 2026-12-12)
 
-1. Go ahead with option A, starting with the phase 0 spike?
-2. Install the plugin inside our patched image (recommended) or into the third-party `plugins/` volume?
-3. Send outcomes: report failure only for guaranteed non-sends and treat unknown results as sent (recommended), or report every timeout as a failure (risk of duplicate replies)?
-4. In scope or later: WhatsApp pairing by QR code in the WebUI, real "typing..." presence, and inbound files by reference.
+1. Option A, starting with the phase 0 spike.
+2. The plugin ships inside our patched image.
+3. Failure only for guaranteed non-sends; unknown results count as sent.
+4. WhatsApp pairing by QR code in the WebUI is in scope. Typing presence and inbound files by reference are later.
+5. Reviews: two GPT-6.2 Sol xhigh reviewers and one Opus 5.5 reviewer, one round, after phases 1 to 5.
+6. Production: rehearse, then cut over. Phase 7 waits a week.
+
+## Phase 0 results
+
+The spike ran the real plugin runtime in the offline core image (2 tests, about 23 s). Nothing blocks the design. Facts it added:
+
+- Outbound dicts match the mapper contract in `docs/bridge-protocol.md`. A file carries `file_ref`, `name`, `size`, `mime_type` and a transfer `url`, with no bytes.
+- A success with only `metadata` keeps MaiBot's internal id and stores the message as sent. A failure is not stored, and its error text reaches only a log line, never the reply tool.
+- A reload, `/offline` or a save that flips `enabled` runs `on_unload` with the socket still open, so the adapter sees close 1012. A new instance listens about 40 ms later. A send in flight is cancelled first and recorded as failed (`E_SHUTTING_DOWN`). A config save that leaves `enabled` alone fires only `on_config_update`.
+- `timeout_ms` has no upper limit. A host timeout does not cancel the plugin coroutine, so the plugin's own deadline is the only real limit.
+- With the gateway not ready, a send falls to the legacy driver and fails in 1 to 2 ms.
+- `set_status_badges` must not be called inside `on_load`. Widgets are pull-only, and a badge change makes the WebUI refetch them.
+- A builtin plugin without a config starts disabled, and a config without `plugin.config_version` fails to load. The runner inherits environment variables, so the token comes from the environment.
+- Session ids from the plugin path equal the legacy ones for groups, DMs and manual-self messages, and `additional_config` survives.
+- Known risk kept: a send already handed to Baileys when a reload cancels it is reported as failed, so the planner may reply again. The window is a few milliseconds per reload.
 
 ## Review log (round 1)
 
