@@ -1,6 +1,6 @@
 # MaiBot WhatsApp group adapter
 
-This adapter connects allowlisted WhatsApp groups (and private chats when `WA_PRIVATE_CHATS=1`) to MaiBot's maim gateway through Baileys. It sends and receives text, mentions, quotes, images, and stickers in both directions. Messages that the account owner types on the phone go to MaiBot as the bot's own history and stop the bot's pending replies in that chat.
+This adapter connects allowlisted WhatsApp groups (and private chats when `WA_PRIVATE_CHATS=1`) to MaiBot's maim gateway through Baileys. It sends and receives text, mentions, quotes, images, and stickers in both directions, and sends MaiBot's files as WhatsApp documents. Messages that the account owner types on the phone go to MaiBot as the bot's own history and stop the bot's pending replies in that chat.
 
 To run the adapter with MaiBot in Docker, follow [deploy/README.md](deploy/README.md). [docs/notes.md](docs/notes.md) explains the MaiBot contracts, delivery, queues, retries, media, and the proxy.
 
@@ -93,7 +93,11 @@ The adapter logs JSON to standard error (stderr). It stops if the paired account
 - A crash at the wrong moment can lose a message. A send that times out is not retried. A send that fails late gets one retry, which in rare cases could post the same reply twice.
 - Every message type MaiBot has a segment for is forwarded, including disappearing and view-once messages: text, images, stickers, voice and audio (as `voice`), and video and documents (as `file`). Reactions, edits, deletions, locations, contacts and polls have no MaiBot segment and are dropped. So are status, channel and Note to Self messages.
 - A message received through someone's broadcast list is treated as a private message from its sender (it needs `WA_PRIVATE_CHATS=1`), and the reply goes to the sender's private chat, never to the list. Broadcasts the owner sends are not forwarded.
+- An animated (Lottie) sticker reaches MaiBot as its built-in PNG preview, as an `emoji`. One without a usable preview is dropped, but when the owner sends one it still stops the bot's pending replies in that chat.
 - A video, document or other file over 2 MiB, a voice note over 16 MiB, an image or sticker over 8 MiB, or an attachment that fails to download reaches MaiBot as a `file` segment with its name, size and type but no bytes, plus its caption.
+- Files MaiBot sends go out as WhatsApp documents of up to 8 MiB, with the reply text as their caption. MaiBot itself refuses a file over 8 MiB or an empty one before sending it; the model sees the error, and the adapter logs nothing.
+- The adapter refuses a whole reply whose file has a name ending in a type that runs, installs or shows active content, such as `.exe`, `.apk`, `.js` or `.html` (`reject` with `file-blocked-type`), or whose bytes are missing, too large or invalid (`file-missing-data`, `file-too-large`, `file-invalid`). MaiBot still counts such a reply as sent.
+- `sent` means Baileys relayed the message to WhatsApp, not that anyone has received it. The adapter's own routine log lines carry no file names.
 - MaiBot keeps a forwarded file's base64 in memory and in its message database until the chat history is cleared, so files make MaiBot's database grow.
 - In private chats, the bot can reply only to people who wrote to it first.
 - Quotes of older messages, rate limits, and reconnect counts reset on restart because they are stored only in memory.

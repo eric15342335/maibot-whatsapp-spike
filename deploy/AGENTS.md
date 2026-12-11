@@ -66,7 +66,7 @@ Adapter log lines are JSON. Main events:
 | Event | Meaning |
 | --- | --- |
 | `whatsapp-open` | Connected; `groups` lists the allowlisted groups the bot is in |
-| `inbound` / `sent` | Message sent to MaiBot / reply posted. `sent` and `sent-late` also carry `latency_ms` and `queue_ms` (see below) |
+| `inbound` / `sent` | Message sent to MaiBot / reply relayed to WhatsApp by Baileys (not proof that anyone received it). `sent` and `sent-late` also carry `latency_ms` and `queue_ms` (see below) |
 | `receipt-failed` | Marking messages as read failed (`reason`, `count`). The messages were still forwarded, and no IDs are logged |
 | `drop`, `reject` | Message ignored or reply refused; `reason` gives the cause (inbound reasons below) |
 | `send-uncertain` | WhatsApp did not confirm a send. `reason=send timeout` may still resolve into `sent-late` or `send-failed-late`; other reasons are final and never retried |
@@ -80,11 +80,11 @@ Adapter log lines are JSON. Main events:
 | `shutdown-drain` | Normal stop only (see "Shutdown drain" in `docs/notes.md`). `left` is how many replies were still queued and lost (they log as rejected), and `waited_ms` is how long the drain took |
 | `whatsapp-restricted` | WhatsApp is limiting the account; sends are paused |
 
-Every inbound message that does not reach MaiBot logs one `drop` line. A group drop carries `group`; a private one carries `chat=private` and no ID. No text, captions or file names are logged.
+Every inbound message that does not reach MaiBot logs one `drop` line. A group drop carries `group`; a private one carries `chat=private` and no ID. The adapter's own routine log lines carry no text, captions or file names.
 
 | `reason` | Cause |
 | --- | --- |
-| `unsupported` | MaiBot has no segment for it. `type` names the WhatsApp type, such as `reactionMessage`, `protocolMessage` (edit or delete), `editedMessage`, `locationMessage` or `mixed` |
+| `unsupported` | MaiBot has no segment for it. `type` names the WhatsApp type, such as `reactionMessage`, `protocolMessage` (edit or delete), `editedMessage`, `locationMessage` or `mixed`. `lottieStickerMessage` is an animated sticker without a usable PNG preview |
 | `stale`, `bad-time` | Older than `WA_MAX_AGE_SEC` (for example, a backlog after a reconnect), or a timestamp in the future |
 | `empty` | Text that is only whitespace |
 | `status`, `channel`, `other-chat` | Status post, channel, or an unknown kind of chat. Received broadcast-list messages are private chats, not drops |
@@ -96,7 +96,17 @@ Every inbound message that does not reach MaiBot logs one `drop` line. A group d
 | `kill-switch`, `maibot-down`, `maibot-write-failed`, `queue-full`, `not-notify` | Traffic paused; MaiBot link down; the write to MaiBot failed (`message`); inbound queue full; history or offline-delivered upserts (`count`; echoes of the bot's own sends are not counted) |
 | `media-too-large`, `media-unsupported`, `media-download-failed`, `media-invalid` | With `kept=metadata`: the message was still forwarded, but the attachment went as name, size and type only. Limits: files 2 MiB, voice 16 MiB, images and stickers 8 MiB. `category` and `status` explain a failed download |
 
-Reply latency: `latency_ms` is the time in whole milliseconds from the MaiBot frame time (`message_info.time`, so it includes MaiBot's thinking time) to the moment WhatsApp confirmed the send. `queue_ms` is the time from the frame reaching the adapter to that moment, so it measures only the adapter's share (chat queue, pacing, and WhatsApp). Both values are non-negative integers (numbers only). On `sent-late`, they reflect the late confirmation. A retry counts from the original frame. To get the median and 90th percentile (p90) of the last 5000 log lines:
+Most `reject` reasons name the check that failed. These ones concern files MaiBot sends, which go out as WhatsApp documents of up to 8 MiB. MaiBot still counts a reply the adapter refused as sent. A file over 8 MiB or an empty one never gets this far: MaiBot refuses it before sending, the model sees the error, and the adapter logs nothing.
+
+| `reason` | Cause |
+| --- | --- |
+| `file-blocked-type` | The file name ends in a type that runs, installs or shows active content, such as `.exe`, `.apk`, `.js`, `.sh` or `.html` (full list in `src/translate.ts`) |
+| `file-missing-data` | The file segment carried no bytes |
+| `file-too-large` | The file is over 8 MiB, so MaiBot sent no bytes or too many |
+| `file-invalid` | The bytes are not strict base64, do not match the declared `size`, or the segment is malformed |
+| `too-many-media` | The reply held more than one image, emoji or file |
+
+Reply latency: `latency_ms` is the time in whole milliseconds from the MaiBot frame time (`message_info.time`, which MaiBot stamps after it generates the reply, so the model's thinking time is not included) to the moment Baileys relayed the message. `queue_ms` is the time from the frame reaching the adapter to that moment, so it measures only the adapter's share (chat queue, pacing, and WhatsApp). Both values are non-negative integers (numbers only). On `sent-late`, they reflect the late confirmation. A retry counts from the original frame. To get the median and 90th percentile (p90) of the last 5000 log lines:
 
 ```bash
 deploy/wa.sh logs adapter 5000 | grep '"event":"sent"' | grep -o '"latency_ms":[0-9]*' | cut -d: -f2 | sort -n | awk '{a[NR]=$1} END{print "n="NR, "median="a[int((NR+1)/2)], "p90="a[int(NR*0.9+0.99)]}'
@@ -112,7 +122,7 @@ MaiBot logs are in Chinese. `检测到新的@消息` means it saw a mention, `�
 - Keep `extra_hosts: host-gateway` out of `deploy/compose.yml` because Docker Desktop adds an IPv6 entry that breaks host LLM connections. On native Linux Docker Engine, `deploy/wa.sh` applies `deploy/compose.linux.yml` automatically (or via explicit `WA_LINUX_HOST_GATEWAY=1` or `0`), setting runtime `extra_hosts` on `maibot` only because `adapter` shares its network namespace and `/etc/hosts`.
 - Docker daemon proxy settings do not reach `docker build` containers. To build behind a proxy, follow "Proxied Linux hosts" in `deploy/README.md`.
 - Building MaiBot from a Windows git checkout requires `core.autocrlf=false` so the entrypoint keeps line feed (LF) line endings. `wa.sh build` sets this when creating the archive.
-- The model often calls `reply` with a `msg_id` outside its context (made-up aliases like `m4jqqga`, `待定`, or `last`). `deploy/maibot_patches.py` (built by `Dockerfile.maibot`) falls back to the newest user message. Group fallback replies omit the quote because the newest message may belong to someone else; private chats keep the quote. MaiBot logs `reply 的 msg_id 不在上下文中` when the fallback runs, while `未找到要回复的目标消息` occurs only when the chat has no user message. A `wa1|...` ID indicates an adapter bug.
+- The model often calls `reply` with a `msg_id` outside its context (made-up aliases like `m4jqqga`, `待定`, or `last`). `deploy/maibot_patches.py` (built by `Dockerfile.maibot`) falls back to the newest user message. Group fallback replies omit the quote because the newest message may belong to someone else; private chats keep the quote. MaiBot logs `reply 的 msg_id 不在上下文中` when the fallback runs; its `target=` names the chosen message by its WhatsApp stanza id only. There is no fallback once the bot has replied to that newest user message or sent an unquoted reply after it, because the message may already be answered; the model then gets `未找到要回复的目标消息` and picks a `msg_id` itself. The same failure occurs when the chat has no user message.
 - The pilot secrets file sets `WA_SEND_MAX_PER_MIN=60` and `WA_SEND_MIN_INTERVAL_MS=1000`. The cap and the interval apply across all chats, and a frame rejected with `rate-cap` is dropped and not retried (see "Outbound queue and pacing" in `docs/notes.md`).
 - `configure` restarts MaiBot and replaces the network namespace shared with the adapter; if the adapter is running, `configure` restarts it too. After any manual MaiBot restart, run `wa.sh restart`, or the adapter will loop on `ECONNREFUSED 127.0.0.1:8001`.
 - `configure` removes MaiBot's default content-avoidance line (`请不要输出违法违规内容...`) from the chat prompts.
