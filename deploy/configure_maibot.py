@@ -85,7 +85,7 @@ def bot(doc: Any) -> None:
     # Group history the planner sees. Planner latency tracks output tokens, not prompt size (see deploy/AGENTS.md).
     doc["chat"]["max_context_size"] = int(env("BOT_MAX_CONTEXT", "200"))
     style = doc["chat"]["reply_style"]
-    for key in ("group_chat_prompt", "private_chat_prompt"):
+    for key in ("group_chat_prompt", "private_chat_prompts"):
         if key in style:  # the operator asked for MaiBot's default content-avoidance line to be removed
             style[key] = str(style[key]).replace(DROP_LINE, "")
     jid = os.environ.get("WA_BOT_JID", "")

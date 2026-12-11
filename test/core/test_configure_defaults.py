@@ -33,3 +33,18 @@ def test_reasoning_effort_env_overrides_and_none_drops(monkeypatch: pytest.Monke
     assert build_catalog()["models"][0]["extra_params"]["chat_template_kwargs"]["reasoning_effort"] == "high"
     monkeypatch.setenv("LLM_REASONING_EFFORT", "none")
     assert "extra_params" not in build_catalog()["models"][0]
+
+
+def test_configure_strips_the_content_line_from_both_chat_prompts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """MaiBot names the keys group_chat_prompt and private_chat_prompts (plural); both lose the dropped line."""
+    monkeypatch.setenv("MAIBOT_TOKEN", "t")
+    monkeypatch.delenv("WA_BOT_JID", raising=False)
+    monkeypatch.delenv("BOT_CLEAR_USERS", raising=False)
+    doc = tomlkit.parse(
+        "[bot]\nnickname = 'x'\n[chat]\nmax_context_size = 1\n[chat.reply_style]\n"
+        f"group_chat_prompt = 'a{_module.DROP_LINE}b'\nprivate_chat_prompts = 'c{_module.DROP_LINE}d'\n"
+        "[maim_message]\n[plugin]\n[personality]\nprofiles = []\n"
+    )
+    _module.bot(doc)
+    style = doc.unwrap()["chat"]["reply_style"]
+    assert style == {"group_chat_prompt": "ab", "private_chat_prompts": "cd"}
