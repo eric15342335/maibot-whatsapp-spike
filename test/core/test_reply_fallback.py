@@ -3,6 +3,7 @@ user message instead of failing with 未找到要回复的目标消息. Runs Mai
 In a group the fallback reply is sent without a quote, because the newest message may be from someone else."""
 
 import asyncio
+import copy
 import json
 import subprocess
 from pathlib import Path
@@ -13,7 +14,7 @@ import pytest
 from maim_message import MessageBase
 
 from src.chat.message_receive.message import SessionMessage
-from src.common.data_models.message_component_data_model import MessageSequence, TextComponent
+from src.common.data_models.message_component_data_model import MessageSequence, ReplyComponent, TextComponent
 from src.common.data_models.reply_generation_data_models import ReplyGenerationResult
 from src.maisaka.builtin_tool import reply
 from src.maisaka.builtin_tool.context import PostProcessedReplyMessage
@@ -56,6 +57,15 @@ def backed(message: SessionMessage, source_kind: str = "user") -> SessionBackedM
     return SessionBackedMessage.from_session_message(
         message, raw_message=message.raw_message, visible_text="x", source_kind=source_kind
     )
+
+
+def bot_reply(template: SessionMessage, quoting: str = "") -> SessionBackedMessage:
+    """A bot reply in the history, quoting the message with this id, or with no quote when `quoting` is empty."""
+    message = copy.deepcopy(template)
+    message.message_id = f"{template.message_id}-bot"
+    components: list[Any] = [ReplyComponent(quoting)] if quoting else []
+    message.raw_message = MessageSequence([*components, TextComponent("好")])
+    return backed(message, source_kind="guided_reply")
 
 
 class FakeRuntime:
@@ -111,8 +121,38 @@ async def test_a_known_msg_id_is_used_as_given() -> None:
 @pytest.mark.parametrize("msg_id", ["m4jqqga", "待定", "last", ""])
 async def test_unknown_msg_id_replies_to_the_newest_user_message(msg_id: str) -> None:
     first, second, *_ = inbound_messages()
-    history = [backed(first), backed(second), backed(first, source_kind="guided_reply")]
+    history = [backed(first), backed(first, source_kind="guided_reply"), backed(second)]
     assert await target_of(FakeRuntime(history), msg_id) == second.message_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("msg_id", "error"),
+    [("m4jqqga", "未找到要回复的目标消息，msg_id=m4jqqga"), ("", "reply 工具需要提供有效的 `msg_id` 参数。")],  # noqa: RUF001
+)
+async def test_no_fallback_once_the_bot_spoke_after_the_newest_user_message(msg_id: str, error: str) -> None:
+    """The newest user message may already be answered, so the model must pick a msg_id itself and retry."""
+    first, second, *_ = inbound_messages()
+    history = [backed(first), backed(second), backed(first, source_kind="guided_reply")]
+    assert (await run(FakeRuntime(history), msg_id)).error == error
+
+
+@pytest.mark.asyncio
+async def test_a_bot_reply_quoting_an_older_message_does_not_block_the_fallback() -> None:
+    """A speaks, B speaks, the bot answers A with a quote: B is still unanswered, so an empty msg_id falls back to B.
+    Once the bot replies without a quote after B, that reply may be the answer to B, so there is no fallback."""
+    first, second, *_ = inbound_messages()
+    history = [backed(first), backed(second), bot_reply(first, quoting=first.message_id)]
+    assert await target_of(FakeRuntime(history), "") == second.message_id
+    history.append(bot_reply(first))
+    assert (await run(FakeRuntime(history), "")).error == "reply 工具需要提供有效的 `msg_id` 参数。"
+
+
+@pytest.mark.asyncio
+async def test_a_bot_reply_quoting_the_newest_user_message_blocks_the_fallback() -> None:
+    first, second, *_ = inbound_messages()
+    history = [backed(first), backed(second), bot_reply(first, quoting=second.message_id)]
+    assert (await run(FakeRuntime(history), "")).error == "reply 工具需要提供有效的 `msg_id` 参数。"
 
 
 @pytest.mark.asyncio
@@ -141,11 +181,15 @@ class Sent:
         self.set_reply: list[bool] = []
         self.reply_message_id: list[str] = []
         self.quote_decisions = 0
+        self.texts: list[str] = []
+        self.outcome: Any = None
 
 
-def run_to_send(monkeypatch: pytest.MonkeyPatch, runtime: FakeRuntime, msg_id: str, normal_quote: bool) -> Sent:
+def run_to_send(
+    monkeypatch: pytest.MonkeyPatch, runtime: FakeRuntime, msg_id: str, normal_quote: bool, generated: str = "ok"
+) -> Sent:
     """Run the reply tool through to the send call. MaiBot's own quote decision is replaced by a fixed answer, so a
-    test can tell the normal decision apart from the forced no-quote."""
+    test can tell the normal decision apart from the forced no-quote. `generated` is the replyer model's raw text."""
     sent = Sent()
 
     class Extensions:
@@ -163,7 +207,7 @@ def run_to_send(monkeypatch: pytest.MonkeyPatch, runtime: FakeRuntime, msg_id: s
     class Replyer:
         async def generate_reply_with_context(self, **_: Any) -> Any:
             result = ReplyGenerationResult()
-            result.completion.response_text = "ok"
+            result.completion.response_text = generated
             return True, result
 
     async def post_process(text: str, **_: Any) -> list[PostProcessedReplyMessage]:
@@ -176,6 +220,8 @@ def run_to_send(monkeypatch: pytest.MonkeyPatch, runtime: FakeRuntime, msg_id: s
     async def send(**kwargs: Any) -> Any:
         sent.set_reply.append(kwargs["set_reply"])
         sent.reply_message_id.append(kwargs["reply_message"].message_id)
+        components = kwargs["message_sequence"].components
+        sent.texts.append("".join(c.text for c in components if isinstance(c, TextComponent)))
         return SimpleNamespace(message_id="out1")
 
     runtime.record_planner_reply = lambda: None  # type: ignore[attr-defined]
@@ -192,18 +238,18 @@ def run_to_send(monkeypatch: pytest.MonkeyPatch, runtime: FakeRuntime, msg_id: s
         post_process_reply_message_items_async=post_process,
     )
     args = {"msg_id": msg_id, "reply_reference": "test"}
-    outcome = asyncio.run(
+    sent.outcome = asyncio.run(
         reply._execute_reply(  # pylint: disable=protected-access
             ctx, args, call_id="c1", bot_user_id="900@s.whatsapp.net", start_attachment_resolution=unused
         )
     )
-    assert outcome.success, getattr(outcome, "error", "")
     return sent
 
 
 def test_group_fallback_sends_without_a_quote(monkeypatch: pytest.MonkeyPatch) -> None:
     first, second, *_ = inbound_messages()
     sent = run_to_send(monkeypatch, FakeRuntime([backed(first), backed(second)], group=True), "m4jqqga", True)
+    assert sent.outcome.success, sent.outcome
     assert sent.set_reply == [False]
     assert sent.quote_decisions == 0
     assert sent.reply_message_id == [second.message_id]
@@ -214,6 +260,7 @@ def test_private_fallback_keeps_the_normal_quote_decision(monkeypatch: pytest.Mo
     first, second, *_ = inbound_messages()
     runtime = FakeRuntime([backed(first), backed(second)], group=False)
     sent = run_to_send(monkeypatch, runtime, "m4jqqga", normal_quote)
+    assert sent.outcome.success, sent.outcome
     assert sent.set_reply == [normal_quote]
     assert sent.quote_decisions == 1
     assert sent.reply_message_id == [second.message_id]
@@ -226,6 +273,47 @@ def test_group_with_a_valid_msg_id_keeps_the_normal_quote_decision(
     first, second, *_ = inbound_messages()
     runtime = FakeRuntime([backed(first), backed(second)], group=True)
     sent = run_to_send(monkeypatch, runtime, first.message_id, normal_quote)
+    assert sent.outcome.success, sent.outcome
     assert sent.set_reply == [normal_quote]
     assert sent.quote_decisions == 1
     assert sent.reply_message_id == [first.message_id]
+
+
+def test_the_reply_sanitizer_runs_before_the_send(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Patch 5 is wired in: the replyer's raw text is cleaned before it is split and sent."""
+    first, second, *_ = inbound_messages()
+    runtime = FakeRuntime([backed(first), backed(second)], group=True)
+    sent = run_to_send(monkeypatch, runtime, first.message_id, False, generated="草稿</think>[图片]真正的回复")
+    assert sent.outcome.success, sent.outcome
+    assert sent.texts == ["真正的回复"]
+
+
+def test_an_all_junk_reply_is_a_reply_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    first, second, *_ = inbound_messages()
+    runtime = FakeRuntime([backed(first), backed(second)], group=True)
+    junk = "<tool_call>当前想法：只输出回复内容"  # noqa: RUF001
+    sent = run_to_send(monkeypatch, runtime, first.message_id, False, generated=junk)
+    assert not sent.outcome.success
+    assert sent.outcome.error == "回复内容清理后为空：只有推理、工具调用、提示词回显或媒体占位符"  # noqa: RUF001
+    assert not sent.texts
+
+
+@pytest.mark.asyncio
+async def test_the_fallback_warning_names_the_chosen_target_by_stanza_id_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The full message key holds the chat and sender ids (phone numbers), so only its last part is logged."""
+    first, second, *_ = inbound_messages()
+    warnings: list[str] = []
+    monkeypatch.setattr(reply.logger, "warning", warnings.append)
+    assert await target_of(FakeRuntime([backed(first), backed(second)]), "m4jqqga") == second.message_id
+    assert len(warnings) == 1
+    assert "m4jqqga" in warnings[0]
+    *chat_parts, stanza_id = second.message_id.split("|")
+    assert chat_parts, "the message key has chat parts before the stanza id"
+    assert f"target={stanza_id}" in warnings[0]
+    assert all(part not in warnings[0] for part in chat_parts if part)
+
+
+def test_the_reply_tool_spec_requires_a_non_empty_msg_id() -> None:
+    schema = reply.get_tool_spec().parameters_schema
+    assert schema is not None
+    assert schema["properties"]["msg_id"]["minLength"] == 1

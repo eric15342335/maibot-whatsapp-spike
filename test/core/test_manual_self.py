@@ -363,7 +363,7 @@ def test_maibot_patches_script_is_idempotent_on_target_tree(tmp_path: Path) -> N
     spec.loader.exec_module(mod)
 
     src_root = Path(os.environ.get("MAIBOT_ROOT", "/opt/MaiBot"))
-    targets = [mod.REPLY, mod.BOT, mod.PROCESSOR, mod.RUNTIME, mod.ENGINE, mod.COMPAT, mod.SEND]
+    targets = [mod.REPLY, mod.BOT, mod.PROCESSOR, mod.RUNTIME, mod.ENGINE, mod.COMPAT, mod.SEND, mod.SENDER, mod.FILES]
     for rel in targets:
         dst = tmp_path / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -373,3 +373,30 @@ def test_maibot_patches_script_is_idempotent_on_target_tree(tmp_path: Path) -> N
     mod.patch(tmp_path)
     after = {rel: (tmp_path / rel).read_bytes() for rel in targets}
     assert after == before, "running patch() on an already-patched tree must leave all files byte-identical"
+
+
+def test_a_late_patch_mismatch_leaves_every_file_untouched(tmp_path: Path) -> None:
+    """The last block of the last patch no longer matches: the script stops before it writes any file."""
+    spec = importlib.util.spec_from_file_location("maibot_patches_late", ROOT / "deploy" / "maibot_patches.py")
+    assert spec is not None
+    assert spec.loader is not None
+    mod: Any = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    src_root = Path(os.environ.get("MAIBOT_ROOT", "/opt/MaiBot"))
+    targets = [mod.REPLY, mod.BOT, mod.PROCESSOR, mod.RUNTIME, mod.ENGINE, mod.COMPAT, mod.SEND, mod.SENDER, mod.FILES]
+    for rel in targets:
+        dst = tmp_path / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        pristine = subprocess.run(["git", "-C", str(src_root), "show", f"HEAD:{rel}"], capture_output=True, check=True)
+        dst.write_bytes(pristine.stdout)
+    sender_file = tmp_path / mod.SENDER
+    sender_text = sender_file.read_text(encoding="utf-8")
+    assert sender_text.count(mod.SENDER_FALLBACK_OLD) == 1
+    sender_file.write_text(sender_text.replace(mod.SENDER_FALLBACK_OLD, "# MaiBot changed here\n"), encoding="utf-8")
+
+    before = {rel: (tmp_path / rel).read_bytes() for rel in targets}
+    with pytest.raises(SystemExit, match="sender_fallback"):
+        mod.patch(tmp_path)
+    after = {rel: (tmp_path / rel).read_bytes() for rel in targets}
+    assert after == before, "no file may change when any block fails to match"
