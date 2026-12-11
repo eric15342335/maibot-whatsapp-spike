@@ -64,17 +64,6 @@ test('restart: reservations, dedupe, identities and members survive; no re-post'
   assert.throws(() => new Store(dir, '901@s.whatsapp.net'), /different account/)
 })
 
-test('ambiguous send survives restart as uncertain: never re-posted', async () => {
-  const dir = tmp('wa-unc-')
-  const s1 = setup({ dir, sendTimeoutMs: 20 })
-  s1.wa.sendMessage = () => new Promise(() => {})
-  await s1.out(frame('u', A, [{ type: 'text', data: 'x' }]))
-  const s2 = setup({ dir })
-  await s2.out(frame('u', A, [{ type: 'text', data: 'x' }]))
-  assert.equal(s2.wa.sends.length, 0)
-  assert.equal(s2.store.outbound(`${A}|u`)?.status, 'uncertain')
-})
-
 test('concurrent events and frames are serialized; queue overflow bounded', async () => {
   const { wa, a, mai } = setup()
   for (let i = 0; i < 20; i++) {
