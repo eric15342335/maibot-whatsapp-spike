@@ -16,6 +16,9 @@ export const MAX_VOICE_BYTES = 16 * 1024 * 1024
  * to 200 messages per chat and in its database, so bigger files go as name, size and type only.
  */
 export const MAX_FILE_BYTES = 2 * 1024 * 1024
+/** Largest file MaiBot sends that goes out as a WhatsApp document. MaiBot includes a file's base64 only up to this size. */
+const MAX_OUTBOUND_FILE_BYTES = 8 * 1024 * 1024
+// Covers both an 8 MiB image and an 8 MiB outbound file.
 const MAX_BASE64_LEN = Math.ceil((MAX_IMAGE_BYTES * 4) / 3) + 4
 const MAX_SEGMENTS = 32
 const AUX_KEYS = new Set(['messageContextInfo', 'senderKeyDistributionMessage'])
@@ -145,6 +148,8 @@ export type InboundMedia = {
   maxBytes: number
   /** True when the declared size is already over maxBytes, so the adapter sends the metadata without downloading. */
   tooLarge: boolean
+  /** Bytes carried in the message itself (a Lottie sticker's PNG thumbnail), as base64. Nothing is downloaded. */
+  base64?: string
 }
 export type InboundContent = {
   kind: 'text' | 'media'
@@ -181,6 +186,9 @@ function unwrapMessage(body: proto.IMessage | null | undefined): proto.IMessage 
     const keys = presentKeys(body)
     if (keys.length !== 1 || !WRAPPER_KEYS.has(keys[0]!)) break
     body = (body as Record<string, { message?: proto.IMessage | null } | null>)[keys[0]!]?.message
+    // The wrapper itself says the sticker is animated, even when the sticker has neither isLottie nor the Lottie mime.
+    const sticker = keys[0] === 'lottieStickerMessage' && body && typeof body === 'object' ? body.stickerMessage : null
+    if (sticker && typeof sticker === 'object') body = { ...body, stickerMessage: { ...sticker, isLottie: true } }
   }
   return body
 }
@@ -190,6 +198,7 @@ export function inboundType(m: WAMessage): string {
   const body = unwrapMessage(m?.message)
   const keys = body && typeof body === 'object' ? presentKeys(body) : []
   if (keys.length > 1) return 'mixed'
+  if (keys[0] === 'stickerMessage' && isLottie(body!.stickerMessage)) return 'lottieStickerMessage'
   return keys.length && /^[A-Za-z]{1,64}$/.test(keys[0]!) ? keys[0]! : 'none'
 }
 
@@ -197,16 +206,25 @@ const normMime = (raw: unknown): string => {
   const mime = typeof raw === 'string' ? raw.split(';')[0]!.trim().toLowerCase() : ''
   return MIME_RE.test(mime) ? mime : ''
 }
-// Control characters, bidirectional overrides and path separators are removed, so the name is safe to show and store.
+/** Animated stickers are Lottie files, which MaiBot cannot read. */
+const isLottie = (s: proto.Message.IStickerMessage | null | undefined): boolean =>
+  !!s && typeof s === 'object' && (s.isLottie === true || normMime(s.mimetype) === 'application/was')
+/**
+ * A sticker's inline PNG thumbnail as base64, or undefined when it is missing, too large or not a PNG. The first chunk
+ * must be IHDR with a width and height from 1 to 4096 pixels.
+ */
+function pngThumbnail(raw: unknown): string | undefined {
+  if (!(raw instanceof Uint8Array) || raw.length < 24 || raw.length > MAX_IMAGE_BYTES) return undefined
+  const buf = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength)
+  if (detectImageMime(buf) !== 'image/png' || buf.toString('latin1', 12, 16) !== 'IHDR') return undefined
+  const [w, h] = [buf.readUInt32BE(16), buf.readUInt32BE(20)]
+  return w >= 1 && w <= 4096 && h >= 1 && h <= 4096 ? buf.toString('base64') : undefined
+}
+// Control characters, format characters (bidirectional marks and overrides among them), line and paragraph separators
+// and path separators are removed, so the name is safe to show and store.
 const hiddenChar = (c: string): boolean => {
   const cp = c.codePointAt(0)!
-  return (
-    cp < 0x20 ||
-    cp === 0x7f ||
-    (cp >= 0x200e && cp <= 0x200f) ||
-    (cp >= 0x202a && cp <= 0x202e) ||
-    (cp >= 0x2066 && cp <= 0x2069)
-  )
+  return cp < 0x20 || cp === 0x7f || cp === 0x2028 || cp === 0x2029 || /\p{Cf}/u.test(c)
 }
 const fileName = (raw: unknown, fallback: string): string => {
   const chars = typeof raw === 'string' ? Array.from(raw) : []
@@ -254,9 +272,14 @@ export function readInbound(m: WAMessage, maxAgeSec: number, nowSec: number): Re
       ALLOWED_IMAGE_MIMES.has(mime) || !mime
         ? { kind: 'image', name: 'image', mime: mime || 'image/jpeg', maxBytes: MAX_IMAGE_BYTES }
         : { kind: 'file', name: 'image', mime, maxBytes: MAX_FILE_BYTES }
+  } else if (type === 'stickerMessage' && isLottie(body.stickerMessage)) {
+    // MaiBot cannot show the animation, so its thumbnail stands in for it. Without one the sticker is dropped.
+    const thumb = pngThumbnail(body.stickerMessage!.pngThumbnail)
+    if (!thumb) return fail('unsupported')
+    media = { kind: 'emoji', name: 'sticker', mime: 'image/png', maxBytes: MAX_IMAGE_BYTES, base64: thumb }
   } else if (type === 'stickerMessage') {
     media =
-      !body.stickerMessage!.isLottie && (ALLOWED_IMAGE_MIMES.has(mime) || !mime)
+      ALLOWED_IMAGE_MIMES.has(mime) || !mime
         ? { kind: 'emoji', name: 'sticker', mime: mime || 'image/webp', maxBytes: MAX_IMAGE_BYTES }
         : { kind: 'file', name: 'sticker', mime: mime || 'application/octet-stream', maxBytes: MAX_FILE_BYTES }
   } else if (type === 'audioMessage') {
@@ -278,8 +301,40 @@ export function readInbound(m: WAMessage, maxAgeSec: number, nowSec: number): Re
     time: ts.value,
     context: msg.contextInfo,
     ...(len !== undefined ? { fileLength: len } : {}),
-    media: { ...media, tooLarge: len !== undefined && len > media.maxBytes },
+    media: { ...media, tooLarge: !media.base64 && len !== undefined && len > media.maxBytes },
   })
+}
+
+/**
+ * True for a recent animated sticker. One without a usable thumbnail is not forwarded, but when the owner sends it, it
+ * still counts as a human takeover.
+ */
+export const isFreshLottie = (m: WAMessage, maxAgeSec: number, nowSec: number): boolean =>
+  inboundType(m) === 'lottieStickerMessage' && checkTimestamp(m, maxAgeSec, nowSec).ok
+
+/**
+ * The cached message to hand Baileys as a quote. Baileys removes contextInfo from the quoted message but does not look
+ * inside the animated sticker wrapper, so the sticker's own quote and mentions would go along. This copy leaves them
+ * out and keeps the cached original as it is.
+ */
+export function quoteForSend(m: WAMessage): WAMessage {
+  const strip = (body: proto.IMessage | null | undefined, depth: number): proto.IMessage | null | undefined => {
+    if (!body || typeof body !== 'object' || depth >= 5) return body
+    const keys = presentKeys(body)
+    if (keys.length !== 1 || !WRAPPER_KEYS.has(keys[0]!)) return body
+    const key = keys[0]!
+    const wrapper = (body as Record<string, { message?: proto.IMessage | null }>)[key]!
+    const inner = wrapper.message
+    let next = strip(inner, depth + 1)
+    const sticker = key === 'lottieStickerMessage' ? inner?.stickerMessage : undefined
+    if (sticker && typeof sticker === 'object' && sticker.contextInfo != null) {
+      const { contextInfo: _, ...rest } = sticker
+      next = { ...inner, stickerMessage: rest }
+    }
+    return next === inner ? body : { ...body, [key]: { ...wrapper, message: next } }
+  }
+  const message = strip(m.message, 0)
+  return message === m.message ? m : { ...m, message }
 }
 
 /**
@@ -414,11 +469,13 @@ export function inboundFrame(i: InboundFrameInput) {
 }
 
 // outbound
-type OutboundMedia = {
-  kind: 'image' | 'sticker'
-  data: Buffer
-  mimetype: ImageMime
-}
+type OutboundMedia =
+  | {
+      kind: 'image' | 'sticker'
+      data: Buffer
+      mimetype: ImageMime
+    }
+  | { kind: 'document'; data: Buffer; mimetype: string; fileName: string }
 
 /** `group` is the chat key (group jid, or the person's canonical id for a private chat). `to` is the jid to send to. */
 export type SendPlan = {
@@ -450,6 +507,10 @@ export type OutboundReject =
   | 'unsupported-segment'
   | 'invalid-media'
   | 'too-many-media'
+  | 'file-missing-data'
+  | 'file-too-large'
+  | 'file-invalid'
+  | 'file-blocked-type'
   | 'text'
 
 export type OutboundPolicy = {
@@ -464,6 +525,56 @@ export type OutboundPolicy = {
   ownActual(chat: string, mid: string): string | undefined
   /** Where to send a private reply to this person. Undefined if they never messaged the bot, or private chats are off. */
   dmJid?(canonical: string): string | undefined
+}
+
+type OutboundFile = { segType: 'file'; data: Buffer; mimetype: string; fileName: string }
+
+// File types that run, install or show active content when opened. A file whose last extension is one of these is refused.
+const BLOCKED_FILE_EXT = new Set(
+  (
+    'exe com bat cmd scr pif msi msp msix appx apk xapk aab ipa dmg pkg app deb rpm jar js jse mjs vbs vbe wsf wsh ' +
+    'hta ps1 psm1 sh py pl rb reg lnk url scf dll sys cpl iso img vhd vhdx html htm svg xht xhtml chm application ' +
+    'gadget inf ins msc'
+  ).split(' '),
+)
+/** True if the name ends in a blocked extension. Trailing dots and spaces, which Windows ignores, do not hide it. */
+const blockedType = (name: string): boolean => {
+  const ext = /\.([^.]+)$/.exec(name.replace(/[. ]+$/, ''))?.[1]
+  return ext !== undefined && BLOCKED_FILE_EXT.has(ext.toLowerCase())
+}
+
+/**
+ * Read an outbound file segment: MaiBot's file with its bytes as base64. The bytes must be strict base64 of 1 byte to
+ * 8 MiB and match the declared size. MaiBot leaves base64 out of bigger files, so those count as too large.
+ */
+function decodeFile(
+  raw: unknown,
+): Result<OutboundFile, 'file-missing-data' | 'file-too-large' | 'file-invalid' | 'file-blocked-type'> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return fail('file-invalid')
+  const f = raw as Record<string, unknown>
+  let size: number | undefined
+  if (f.size != null) {
+    if (typeof f.size === 'string' && /^\d{1,16}$/.test(f.size)) size = Number(f.size)
+    else if (typeof f.size === 'number' && Number.isSafeInteger(f.size) && f.size >= 0) size = f.size
+    else return fail('file-invalid')
+    if (size > MAX_OUTBOUND_FILE_BYTES) return fail('file-too-large')
+  }
+  const b64 = f.base64
+  if (b64 == null || b64 === '') return fail('file-missing-data')
+  if (typeof b64 !== 'string') return fail('file-invalid')
+  if (b64.length > MAX_BASE64_LEN) return fail('file-too-large')
+  if (b64.length % 4 !== 0 || !BASE64_RE.test(b64)) return fail('file-invalid')
+  const data = Buffer.from(b64, 'base64')
+  if (data.length > MAX_OUTBOUND_FILE_BYTES) return fail('file-too-large')
+  if (!data.length || (size !== undefined && data.length !== size)) return fail('file-invalid')
+  const name = fileName(f.name, 'file')
+  if (blockedType(name)) return fail('file-blocked-type')
+  return ok({
+    segType: 'file',
+    data,
+    mimetype: normMime(f.mime_type) || 'application/octet-stream',
+    fileName: name,
+  })
 }
 
 /** Outbound frames older than this are dropped. MaiBot replies can take a while, so the floor is 10 minutes. */
@@ -518,7 +629,7 @@ export function parseOutbound(raw: unknown, p: OutboundPolicy): Result<SendPlan,
   let text = ''
   let quoteKey: string | undefined
   const mentions: string[] = []
-  let media: { segType: 'image' | 'emoji'; data: Buffer; mimetype: ImageMime } | undefined
+  let media: { segType: 'image' | 'emoji'; data: Buffer; mimetype: ImageMime } | OutboundFile | undefined
   for (const s of segs) {
     if (s?.type === 'text' && typeof s.data === 'string') text += s.data
     else if (s?.type === 'reply' && typeof s.data === 'string') {
@@ -540,23 +651,31 @@ export function parseOutbound(raw: unknown, p: OutboundPolicy): Result<SendPlan,
       const decoded = decodeBase64Image(s.data)
       if (!decoded.ok) return decoded
       media = { segType: s.type, ...decoded.value }
+    } else if (s?.type === 'file') {
+      if (media) return fail('too-many-media')
+      const decoded = decodeFile(s.data)
+      if (!decoded.ok) return decoded
+      media = decoded.value
     } else return fail('unsupported-segment')
   }
   if (!media && frameBytes > MAX_TEXT_FRAME_BYTES) return fail('frame')
   if (text.length > p.maxTextLength) return fail('text')
   if (!media && !text.trim()) return fail('text')
   const trimmedCaption = media && !text.trim() ? '' : text
-  const outMedia: OutboundMedia | undefined = media
-    ? {
-        // WhatsApp stickers cannot carry captions or mentions; send WebP emojis as stickers only when standalone.
-        kind:
-          media.segType === 'emoji' && media.mimetype === 'image/webp' && !trimmedCaption && !mentions.length
-            ? 'sticker'
-            : 'image',
-        data: media.data,
-        mimetype: media.mimetype,
-      }
-    : undefined
+  const outMedia: OutboundMedia | undefined =
+    media?.segType === 'file'
+      ? { kind: 'document', data: media.data, mimetype: media.mimetype, fileName: media.fileName }
+      : media
+        ? {
+            // WhatsApp stickers cannot carry captions or mentions; send WebP emojis as stickers only when standalone.
+            kind:
+              media.segType === 'emoji' && media.mimetype === 'image/webp' && !trimmedCaption && !mentions.length
+                ? 'sticker'
+                : 'image',
+            data: media.data,
+            mimetype: media.mimetype,
+          }
+        : undefined
   return ok({
     group,
     to,

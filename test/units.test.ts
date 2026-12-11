@@ -13,10 +13,11 @@ import {
   downloadTarget,
   inboundType,
   parseOutbound,
+  quoteForSend,
   readInbound,
   type OutboundPolicy,
 } from '../src/translate.ts'
-import { A, B, BOT, HUMAN, HUMAN_LID, K, NOW, NOW_S, OTHER, baseEnv, frame } from './helpers.ts'
+import { A, B, BOT, HUMAN, HUMAN_LID, JPEG_BYTES, K, NOW, NOW_S, OTHER, PNG_BYTES, baseEnv, frame } from './helpers.ts'
 
 // config
 
@@ -217,7 +218,8 @@ test('readInbound: accepts text and every attachment MaiBot has a segment for; r
     [wa({ imageMessage: { caption: 'x'.repeat(5000) } }), 'ok'],
     [wa({ imageMessage: { contextInfo: { expiration: 86400 } } }), 'ok'],
     [wa({ stickerMessage: { mimetype: 'image/webp' } }), 'ok'],
-    [wa({ stickerMessage: { isLottie: true } }), 'ok'],
+    [wa({ stickerMessage: { isLottie: true } }), 'unsupported'],
+    [wa({ stickerMessage: { isLottie: true, pngThumbnail: PNG_BYTES } }), 'ok'],
     [wa({ conversation: 'hi', imageMessage: {} }), 'unsupported'],
     [wa({ conversation: 'hi', imageMessage: null }), 'ok'],
     [wa({ conversation: 'hi', messageContextInfo: {}, senderKeyDistributionMessage: {} }), 'ok'],
@@ -279,15 +281,19 @@ test('readInbound maps each attachment to its MaiBot segment kind, name, type, s
     text: '',
     len: undefined,
   })
-  assert.deepEqual(media({ stickerMessage: { mimetype: 'application/was', isLottie: true } }), {
-    kind: 'file',
-    name: 'sticker',
-    mime: 'application/was',
-    maxBytes: 2 * MIB,
-    tooLarge: false,
-    text: '',
-    len: undefined,
-  })
+  assert.deepEqual(
+    media({ stickerMessage: { mimetype: 'application/was', isLottie: true, pngThumbnail: PNG_BYTES, fileLength: 9 } }),
+    {
+      kind: 'emoji',
+      name: 'sticker',
+      mime: 'image/png',
+      maxBytes: 8 * MIB,
+      tooLarge: false,
+      base64: PNG_BYTES.toString('base64'),
+      text: '',
+      len: 9,
+    },
+  )
   assert.deepEqual(media({ audioMessage: { mimetype: 'audio/ogg; codecs=opus', ptt: true, fileLength: 2048 } }), {
     kind: 'voice',
     name: 'voice',
@@ -335,15 +341,75 @@ test('readInbound maps each attachment to its MaiBot segment kind, name, type, s
   assert.ok(r.ok && r.value.text === 'bot test' && r.value.context?.stanzaId === 'q1')
 })
 
-test('readInbound unwraps animated stickers and file names lose bidirectional controls', () => {
-  const r = readInbound(
-    wa({ lottieStickerMessage: { message: { stickerMessage: { isLottie: true, mimetype: 'application/was' } } } }),
-    120,
-    NOW_S,
-  )
-  assert.ok(r.ok && r.value.media?.kind === 'file' && r.value.media.name === 'sticker')
+test('an animated sticker becomes its PNG thumbnail as an emoji, or is unsupported without a usable one', () => {
+  const lottie = (sticker: object) =>
+    wa({
+      lottieStickerMessage: {
+        message: { stickerMessage: { isLottie: true, mimetype: 'application/was', ...sticker } },
+      },
+    })
+  const r = readInbound(lottie({ pngThumbnail: PNG_BYTES }), 120, NOW_S)
+  assert.ok(r.ok && r.value.media?.kind === 'emoji' && r.value.media.base64 === PNG_BYTES.toString('base64'))
+  // The animated file itself is never forwarded, whatever its declared size.
+  const big = readInbound(lottie({ pngThumbnail: PNG_BYTES, fileLength: 9 * MIB }), 120, NOW_S)
+  assert.ok(big.ok && big.value.media?.kind === 'emoji' && !big.value.media.tooLarge)
+  const tooBig = Buffer.concat([PNG_BYTES, Buffer.alloc(8 * MIB + 1 - PNG_BYTES.length)])
+  for (const thumb of [undefined, null, Buffer.alloc(0), JPEG_BYTES, Buffer.from('not a png'), tooBig]) {
+    const m = lottie({ pngThumbnail: thumb })
+    assert.equal(reason(readInbound(m, 120, NOW_S)), 'unsupported', String(thumb?.length))
+    assert.equal(inboundType(m), 'lottieStickerMessage')
+  }
+  // The isLottie flag alone, or the Lottie mime type alone, marks an animated sticker too.
+  assert.equal(reason(readInbound(wa({ stickerMessage: { mimetype: 'application/was' } }), 120, NOW_S)), 'unsupported')
+  assert.equal(inboundType(wa({ stickerMessage: { isLottie: true } })), 'lottieStickerMessage')
+  assert.equal(inboundType(wa({ stickerMessage: { mimetype: 'image/webp' } })), 'stickerMessage')
+})
+
+const wrapped = (sticker: object) => wa({ lottieStickerMessage: { message: { stickerMessage: sticker } } })
+/** PNG_BYTES with one big-endian int overwritten. */
+const png = (at: number, value: number) => {
+  const b = Buffer.from(PNG_BYTES)
+  b.writeUInt32BE(value, at)
+  return b
+}
+
+test('the animated sticker wrapper marks its sticker as Lottie, and a thumbnail needs a sane PNG header', () => {
+  const r = readInbound(wrapped({ pngThumbnail: PNG_BYTES }), 120, NOW_S)
+  assert.ok(r.ok && r.value.media?.kind === 'emoji' && r.value.media.base64 === PNG_BYTES.toString('base64'))
+  const bare = wrapped({ directPath: '/s' })
+  assert.equal(reason(readInbound(bare, 120, NOW_S)), 'unsupported')
+  assert.equal(inboundType(bare), 'lottieStickerMessage')
+  const notIhdr = Buffer.from(PNG_BYTES)
+  notIhdr.write('IDAT', 12, 'latin1')
+  const edge = png(16, 4096)
+  edge.writeUInt32BE(4096, 20)
+  assert.ok(readInbound(wrapped({ pngThumbnail: edge }), 120, NOW_S).ok, '4096 by 4096 is allowed')
+  for (const thumb of [
+    PNG_BYTES.subarray(0, 8),
+    PNG_BYTES.subarray(0, 23),
+    notIhdr,
+    png(16, 0),
+    png(20, 0),
+    png(16, 4097),
+    png(20, 4097),
+  ])
+    assert.equal(
+      reason(readInbound(wrapped({ pngThumbnail: thumb }), 120, NOW_S)),
+      'unsupported',
+      thumb.toString('hex'),
+    )
+})
+
+test('file names lose bidirectional controls', () => {
   const d = readInbound(wa({ documentMessage: { fileName: 'invoice\u202Efdp.exe\u2066x\u200F' } }), 120, NOW_S)
   assert.ok(d.ok && d.value.media?.name === 'invoicefdp.exex')
+  // Every Unicode format character and the line and paragraph separators go too.
+  const hidden = [0x61c, 0x2028, 0x2029, 0xfeff, 0xad, 0x200b, 0x2060, 0xe0001].map(c => String.fromCodePoint(c))
+  const e = readInbound(wa({ documentMessage: { fileName: 'a' + hidden.join('b') + '.pdf' } }), 120, NOW_S)
+  assert.ok(
+    e.ok && e.value.media?.name === 'a' + 'b'.repeat(hidden.length - 1) + '.pdf',
+    e.ok ? e.value.media?.name : '',
+  )
 })
 
 const doc = (url?: string) =>
@@ -519,6 +585,116 @@ test('parseOutbound: rejects each unsafe frame with its own reason', () => {
     [out([{ type: 'text', data: 'x'.repeat(LIMIT + 1) }]), 'text'],
   ]
   for (const [raw, want] of cases) assert.equal(reason(parseOutbound(raw, policy)), want, String(raw).slice(0, 120))
+})
+
+const fileSeg = (extra: object) => ({
+  type: 'file',
+  data: { file_ref: 'ab12', name: 'a.pdf', mime_type: 'application/pdf', ...extra },
+})
+
+test('parseOutbound: a file segment without valid bytes rejects the frame with a reason that says why', () => {
+  const file = (data: unknown) => out([T, { type: 'file', data }])
+  const f = (extra: object) => out([T, fileSeg(extra)])
+  const over = Buffer.alloc(8 * MIB + 1).toString('base64')
+  const cases: [unknown, string][] = [
+    [f({ size: '3' }), 'file-missing-data'],
+    [f({ size: '3', base64: '' }), 'file-missing-data'],
+    [f({ size: '3', base64: null }), 'file-missing-data'],
+    [f({ size: String(8 * MIB + 1) }), 'file-too-large'],
+    [f({ base64: over }), 'file-too-large'],
+    [f({ base64: over + 'AAAA' }), 'file-too-large'],
+    [f({ base64: 'not!base64' }), 'file-invalid'],
+    [f({ base64: 'AAA' }), 'file-invalid'],
+    [f({ base64: 'A===' }), 'file-invalid'],
+    [f({ base64: 'AA AA' }), 'file-invalid'],
+    [f({ base64: 7 }), 'file-invalid'],
+    [f({ base64: 'AAAA', size: '4' }), 'file-invalid'],
+    [f({ base64: 'AAAA', size: '-3' }), 'file-invalid'],
+    [f({ base64: 'AAAA', size: '3.0' }), 'file-invalid'],
+    [f({ base64: 'AAAA', size: 4 }), 'file-invalid'],
+    [file('AAAA'), 'file-invalid'],
+    [file(null), 'file-invalid'],
+    [out([fileSeg({ base64: 'AAAA' }), fileSeg({ base64: 'AAAA' })]), 'too-many-media'],
+    [out([{ type: 'image', data: PNG_BYTES.toString('base64') }, fileSeg({ base64: 'AAAA' })]), 'too-many-media'],
+    [out([fileSeg({ base64: 'AAAA' }), { type: 'emoji', data: PNG_BYTES.toString('base64') }]), 'too-many-media'],
+  ]
+  for (const [raw, want] of cases) assert.equal(reason(parseOutbound(raw, policy)), want, String(raw).slice(0, 160))
+})
+
+test('parseOutbound: a file becomes a document with a safe name and type, and the text becomes its caption', () => {
+  const pdf = Buffer.from('%PDF-1.7 document', 'binary')
+  const pdfSeg = (extra: object) => ({
+    type: 'file',
+    data: { file_ref: 'ab12', base64: pdf.toString('base64'), ...extra },
+  })
+  assert.deepEqual(
+    accepted(
+      out([
+        { type: 'reply', data: `wa1|${BOT}|${A}|${HUMAN}|q1` },
+        { type: 'at', data: HUMAN },
+        { type: 'text', data: '请看' },
+        pdfSeg({ name: '报\u202E告/x\\.pdf\u0007', size: String(pdf.length), mime_type: 'Application/PDF; q=1' }),
+      ]),
+    ),
+    {
+      group: A,
+      to: A,
+      private: false,
+      mid: 'mai-1',
+      time: NOW_S,
+      text: '@321 请看',
+      mentions: [HUMAN_LID],
+      quoteKey: `wa1|${BOT}|${A}|${HUMAN}|q1`,
+      media: { kind: 'document', data: pdf, mimetype: 'application/pdf', fileName: '报告x.pdf' },
+    },
+  )
+  const alone = accepted(out([pdfSeg({ name: ' /\\ ', mime_type: 'not a mime' }), { type: 'text', data: '  ' }]))
+  assert.equal(alone.text, '', 'a blank caption is left out')
+  assert.deepEqual(alone.media, {
+    kind: 'document',
+    data: pdf,
+    mimetype: 'application/octet-stream',
+    fileName: 'file',
+  })
+  assert.equal((accepted(out([pdfSeg({ name: 'n'.repeat(300) })])).media as { fileName: string }).fileName.length, 255)
+  const exact = Buffer.alloc(8 * MIB, 1)
+  const max = accepted(out([pdfSeg({ base64: exact.toString('base64'), size: String(exact.length), name: 'a.bin' })]))
+  assert.equal(max.media?.data.length, 8 * MIB)
+})
+
+const named = (name: string) => out([fileSeg({ base64: 'AAAA', size: '3', name })])
+test('parseOutbound: a file whose last extension runs, installs or renders active content is refused', () => {
+  const rlo = String.fromCodePoint(0x202e)
+  for (const name of [
+    'invoice.pdf.exe',
+    'SETUP.EXE',
+    'a.Apk',
+    'run.ps1',
+    'page.html',
+    'x.svg',
+    'disk.iso',
+    'a.exe.',
+    'a.exe . ',
+    `invoice${rlo}fdp.exe`,
+    'a.application',
+    'a.msc',
+  ])
+    assert.equal(reason(parseOutbound(named(name), policy)), 'file-blocked-type', name)
+  for (const name of ['report.pdf', 'exe', 'notes.txt', 'a.exe.pdf', 'archive.zip', 'photo.png', 'a.shx'])
+    assert.equal(reason(parseOutbound(named(name), policy)), 'ok', name)
+})
+
+test('quoteForSend drops the nested sticker context of a wrapped animated sticker from a copy only', () => {
+  const sticker = { isLottie: true, pngThumbnail: PNG_BYTES, contextInfo: { stanzaId: 'q0', mentionedJid: [HUMAN] } }
+  const m = wa({ ephemeralMessage: { message: { lottieStickerMessage: { message: { stickerMessage: sticker } } } } })
+  const before = JSON.stringify(m)
+  const copy = quoteForSend(m)
+  const inner = copy.message?.ephemeralMessage?.message?.lottieStickerMessage?.message?.stickerMessage
+  assert.ok(inner && inner.contextInfo == null && inner.isLottie === true && inner.pngThumbnail === PNG_BYTES)
+  assert.equal(JSON.stringify(m), before, 'the cached message is unchanged')
+  assert.equal(copy.key, m.key)
+  const plain = wa({ extendedTextMessage: { text: 'hi', contextInfo: { stanzaId: 'q0' } } })
+  assert.equal(quoteForSend(plain), plain, 'other messages pass through as they are')
 })
 
 const accepted = (raw: unknown) => {

@@ -422,6 +422,114 @@ test('outbound image and emoji segments send properly formatted WhatsApp media m
   assert.equal(logs.filter(l => l.event === 'sent' && l.media === 'image').length, 4)
 })
 
+const file = (bytes: Buffer, extra: object) => ({
+  type: 'file',
+  data: { file_ref: 'ab12', size: String(bytes.length), base64: bytes.toString('base64'), ...extra },
+})
+
+test('outbound file segments go out as WhatsApp documents with caption, quote and mentions; logs keep no name or bytes', async () => {
+  const { wa, emit, out, logs } = setup()
+  await emit([msg('u1', A, '发个文件', { participant: HUMAN_LID, participantAlt: HUMAN })])
+  await out(
+    frame('out-doc', A, [
+      { type: 'reply', data: K(A, HUMAN, 'u1') },
+      { type: 'at', data: HUMAN },
+      { type: 'text', data: '请看' },
+      file(PDF_BYTES, { name: '报告.pdf', mime_type: 'application/pdf' }),
+    ]),
+  )
+  // A GIF sent as a file stays a document: only image and emoji segments are converted.
+  await out(frame('out-gif-doc', A, [file(GIF_BYTES, { name: 'a.gif', mime_type: 'image/gif' })]))
+  await out(frame('out-nodata', A, [file(PDF_BYTES, { name: '缺数据.pdf', base64: undefined })]))
+  await out(
+    frame('out-big', A, [
+      { type: 'file', data: { name: '大文件.zip', size: String(9 * 1024 * 1024), mime_type: 'application/zip' } },
+    ]),
+  )
+  await out(frame('out-bad', A, [file(PDF_BYTES, { name: '坏.pdf', size: '1' })]))
+  await out(frame('out-exe', A, [file(PDF_BYTES, { name: '发票.pdf.exe', mime_type: 'application/pdf' })]))
+
+  assert.equal(wa.sends.length, 2)
+  assert.deepEqual(wa.sends[0]!.content, {
+    document: PDF_BYTES,
+    mimetype: 'application/pdf',
+    fileName: '报告.pdf',
+    caption: '@321 请看',
+    mentions: [HUMAN_LID],
+  })
+  assert.equal(wa.sends[0]!.opts.quoted?.key.id, 'u1')
+  assert.deepEqual(wa.sends[1]!.content, { document: GIF_BYTES, mimetype: 'image/gif', fileName: 'a.gif' })
+  assert.equal(logs.filter(l => l.event === 'sent' && l.media === 'document').length, 2)
+  assert.deepEqual(
+    logs.filter(l => l.event === 'reject').map(l => l.reason),
+    ['file-missing-data', 'file-too-large', 'file-invalid', 'file-blocked-type'],
+  )
+  const logText = JSON.stringify(logs)
+  for (const secret of [
+    '报告',
+    '发票',
+    'a.gif',
+    '缺数据',
+    '大文件',
+    '坏',
+    PDF_BYTES.toString('base64'),
+    GIF_BYTES.toString('base64'),
+  ])
+    assert.ok(!logText.includes(secret), 'no file names or bytes in logs')
+})
+
+const lottie = (id: string, sticker: object) =>
+  msg(id, A, '', {
+    message: {
+      lottieStickerMessage: {
+        message: { stickerMessage: { isLottie: true, mimetype: 'application/was', directPath: '/s', ...sticker } },
+      },
+    },
+  })
+
+test('an animated sticker reaches MaiBot as its PNG thumbnail without a download, or is dropped as unsupported', async () => {
+  let called = 0
+  const { mai, emit, logs } = setup({
+    downloadMedia: async () => {
+      called++
+      return PNG_BYTES
+    },
+  })
+  await emit([lottie('l1', { pngThumbnail: PNG_BYTES })])
+  await emit([lottie('l2', {})])
+  await emit([lottie('l3', { pngThumbnail: JPEG_BYTES })])
+  assert.equal(called, 0, 'the animation itself is never downloaded')
+  assert.deepEqual(
+    mai.frames.map(f => f.message_segment.data),
+    [[{ type: 'emoji', data: PNG_BYTES.toString('base64') }]],
+  )
+  assert.ok(logs.some(l => l.event === 'inbound' && l.media === 'emoji'))
+  assert.deepEqual(dropLog(logs), [
+    { event: 'drop', reason: 'unsupported', group: A, type: 'lottieStickerMessage' },
+    { event: 'drop', reason: 'unsupported', group: A, type: 'lottieStickerMessage' },
+  ])
+})
+
+test('quoting a wrapped animated sticker leaves out the quote and mentions the sticker itself carried', async () => {
+  const { wa, emit, out } = setup()
+  const m = lottie('lq', { pngThumbnail: PNG_BYTES, contextInfo: { stanzaId: 'older', mentionedJid: [OTHER] } })
+  await emit([m])
+  await out(
+    frame('out-q', A, [
+      { type: 'reply', data: K(A, HUMAN, 'lq') },
+      { type: 'text', data: '好看' },
+    ]),
+  )
+  assert.equal(wa.sends.length, 1)
+  const sent = wa.sends[0]!.opts.quoted
+  assert.equal(sent?.key.id, 'lq')
+  const inner = sent.message.lottieStickerMessage.message.stickerMessage
+  assert.equal(inner.contextInfo, undefined)
+  assert.ok(inner.pngThumbnail?.length, 'the rest of the sticker stays')
+  const cached = m.message!.lottieStickerMessage!.message!.stickerMessage!
+  assert.equal(cached.contextInfo?.stanzaId, 'older', 'the cached original keeps its context')
+})
+
 test('outbound rejects invalid media, multiple media segments, oversized payloads, and enforces aggregate queue byte cap', async () => {
   const { wa, out, logs } = setup()
   const png64 = PNG_BYTES.toString('base64')

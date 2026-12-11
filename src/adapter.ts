@@ -14,10 +14,12 @@ import {
   inboundFrame,
   inboundSegments,
   inboundType,
+  isFreshLottie,
   isUserJid,
   messageKey,
   normJid,
   parseOutbound,
+  quoteForSend,
   readInbound,
   isStale,
   type ImageMime,
@@ -47,6 +49,7 @@ export type WaSendContent =
   | { text: string; mentions?: string[] }
   | { image: Buffer; mimetype: ImageMime; caption?: string; mentions?: string[] }
   | { sticker: Buffer }
+  | { document: Buffer; mimetype: string; fileName: string; caption?: string; mentions?: string[] }
 
 /** Downloads decrypted bytes for one inbound WhatsApp media message, enforcing a byte cap and timeout. */
 export type MediaDownloader = (message: WAMessage, maxBytes: number, timeoutMs: number) => Promise<Buffer>
@@ -514,8 +517,10 @@ export class Adapter {
       if (!k || typeof k.id !== 'string' || !STANZA_ID.test(k.id)) continue
       const cls = this.#classifyInbound(k, false)
       if (!cls || !cls.isManualSelf) continue
-      const content = readInbound(m, this.#o.maxAgeSec, this.#now() / 1000)
-      if (!content.ok) continue
+      const nowSec = this.#now() / 1000
+      const content = readInbound(m, this.#o.maxAgeSec, nowSec)
+      // An animated sticker without a usable thumbnail is not forwarded, but it is still the owner taking over.
+      if (!content.ok && !isFreshLottie(m, this.#o.maxAgeSec, nowSec)) continue
       const chat = cls.isGroup ? cls.chatJid : store.canonical(cls.rawPeer)
       const id = this.#key(chat, this.#o.account, k.id)
       if (store.isOwnActual(chat, id) || store.seen(id)) continue
@@ -617,6 +622,12 @@ export class Adapter {
     const content = readInbound(m, this.#o.maxAgeSec, arrived / 1000)
     if (!content.ok) {
       if (content.reason === 'stale') this.dropped.stale++
+      // An animated sticker without a usable thumbnail is not forwarded, but it is still the owner taking over.
+      if (isManualSelf && isFreshLottie(m, this.#o.maxAgeSec, arrived / 1000)) {
+        const chat = isGroup ? chatJid : store.canonical(rawPeer)
+        const id = this.#key(chat, this.#o.account, k.id)
+        if (!store.isOwnActual(chat, id) && !store.seen(id)) this.#noteManual(chat)
+      }
       return void this.#dropIn(content.reason, cls, content.reason === 'unsupported' ? { type: inboundType(m) } : {})
     }
 
@@ -726,6 +737,7 @@ export class Adapter {
       },
       skipped: { reason, extra },
     })
+    if (media.base64 && media.kind !== 'file') return { segment: { type: media.kind, data: media.base64 } }
     if (media.tooLarge) return meta(declared, 'media-too-large')
     if (!this.#o.downloadMedia) return meta(declared, 'media-unsupported')
     const image = media.kind === 'image' || media.kind === 'emoji'
@@ -825,7 +837,7 @@ export class Adapter {
       return
     }
     const media = parsed.value.media
-    if (media?.mimetype === 'image/gif') {
+    if (media && media.kind !== 'document' && media.mimetype === 'image/gif') {
       // WhatsApp clients do not show GIF images, so send the first frame as a PNG. The pixel cap bounds decode memory.
       try {
         media.data = await sharp(media.data, { limitInputPixels: 4096 * 4096 })
@@ -841,7 +853,8 @@ export class Adapter {
     const plan: Planned = { ...parsed.value, arrived, manualGen: gen }
     const why = this.#blocked(plan)
     if (why) return reject(why)
-    const quoted = plan.quoteKey ? this.#quotes.get(plan.quoteKey) : undefined // unknown or expired quote: send as plain text
+    const cached = plan.quoteKey ? this.#quotes.get(plan.quoteKey) : undefined // unknown or expired quote: send as plain text
+    const quoted = cached && quoteForSend(cached)
 
     const rkey = `${plan.group}|${plan.mid}`
     if (store.outbound(rkey)) return reject('duplicate')
@@ -908,12 +921,20 @@ export class Adapter {
     const content: WaSendContent = plan.media
       ? plan.media.kind === 'sticker'
         ? { sticker: plan.media.data }
-        : {
-            image: plan.media.data,
-            mimetype: plan.media.mimetype,
-            ...(plan.text ? { caption: plan.text } : {}),
-            ...(plan.mentions.length ? { mentions: plan.mentions } : {}),
-          }
+        : plan.media.kind === 'document'
+          ? {
+              document: plan.media.data,
+              mimetype: plan.media.mimetype,
+              fileName: plan.media.fileName,
+              ...(plan.text ? { caption: plan.text } : {}),
+              ...(plan.mentions.length ? { mentions: plan.mentions } : {}),
+            }
+          : {
+              image: plan.media.data,
+              mimetype: plan.media.mimetype,
+              ...(plan.text ? { caption: plan.text } : {}),
+              ...(plan.mentions.length ? { mentions: plan.mentions } : {}),
+            }
       : { text: plan.text, ...(plan.mentions.length ? { mentions: plan.mentions } : {}) }
     const sendOpts = { ...(quoted ? { quoted } : {}), ...(stanzaId ? { messageId: stanzaId } : {}) }
     const sending = wa.sendMessage(plan.to, content, sendOpts)

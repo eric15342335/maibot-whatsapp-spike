@@ -72,6 +72,8 @@ export function fakeWa() {
       image?: Buffer
       mimetype?: string
       sticker?: Buffer
+      document?: Buffer
+      fileName?: string
     }
     opts: any
   }[] = []
@@ -95,7 +97,14 @@ export function fakeWa() {
           ? { conversation: content.text }
           : 'image' in content
             ? { imageMessage: { mimetype: content.mimetype, ...(content.caption ? { caption: content.caption } : {}) } }
-            : { stickerMessage: { mimetype: 'image/webp' } }
+            : 'document' in content
+              ? {
+                  documentMessage: {
+                    mimetype: content.mimetype,
+                    ...(content.caption ? { caption: content.caption } : {}),
+                  },
+                }
+              : { stickerMessage: { mimetype: 'image/webp' } }
       return msg('OUT' + ++n, g, '', { fromMe: true, participant: BOT, message })
     },
   }

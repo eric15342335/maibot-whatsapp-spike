@@ -214,6 +214,87 @@ test('manual fromMe message suppresses a reply already inside pacing sleep, stal
   assert.equal(logs.filter(l => l.event === 'reject' && l.reason === 'human-takeover').length, 2)
 })
 
+// An animated sticker without a usable thumbnail, sent by the owner. It is not forwarded to MaiBot.
+const bareLottie = (id: string, chat: string, ts = NOW_S) =>
+  msg(id, chat, '', {
+    fromMe: true,
+    participant: BOT,
+    ts,
+    message: { lottieStickerMessage: { message: { stickerMessage: { isLottie: true, directPath: '/s' } } } },
+  })
+
+test('an owner animated sticker without a thumbnail still takes over a reply waiting for pacing', async () => {
+  let now = NOW
+  let releaseSleep!: () => void
+  const sleepGate = new Promise<void>(r => {
+    releaseSleep = r
+  })
+  let enteredSleep!: () => void
+  const inSleep = new Promise<void>(r => {
+    enteredSleep = r
+  })
+  const { a, mai, wa, out, logs } = setup({
+    now: () => now,
+    sendMinIntervalMs: 1000,
+    sleep: async ms => {
+      enteredSleep()
+      await sleepGate
+      now += ms
+    },
+  })
+  await out(frame('r0', A, T('earlier'), { time: NOW_S }))
+  a.onFrame(JSON.stringify(frame('r-waiting', A, T('waiting'), { time: NOW_S })))
+  await inSleep
+  now += 200
+  // Received directly, so only the inbound handler sees it.
+  await a.receive({ type: 'notify', messages: [bareLottie('man-lottie', A, Math.floor(now / 1000))] })
+  // An old one is not a takeover.
+  await a.receive({ type: 'notify', messages: [bareLottie('old-lottie', B, NOW_S - 3600)] })
+  releaseSleep()
+  await a.idle()
+  await out(frame('r-b', B, T('other group ok'), { time: NOW_S }))
+  assert.deepEqual(
+    wa.sends.map(s => s.content.text),
+    ['earlier', 'other group ok'],
+  )
+  assert.equal(mai.frames.length, 0)
+  assert.ok(logs.some(l => l.event === 'reject' && l.reason === 'human-takeover'))
+  assert.ok(logs.some(l => l.event === 'drop' && l.reason === 'unsupported' && l.type === 'lottieStickerMessage'))
+})
+
+test('the upsert pre-scan counts an owner animated sticker without a thumbnail as a takeover', async () => {
+  let releaseDownload!: () => void
+  const dlGate = new Promise<void>(r => {
+    releaseDownload = r
+  })
+  let dlStarted!: () => void
+  const started = new Promise<void>(r => {
+    dlStarted = r
+  })
+  const { a, wa, logs } = setup({
+    downloadMedia: async () => {
+      dlStarted()
+      await dlGate
+      return PNG_BYTES
+    },
+  })
+  // A slow download in chat A holds the inbound queue, so only the pre-scan can act on chat B.
+  wa.ev.emit('messages.upsert', {
+    type: 'notify',
+    messages: [msg('slow-a', A, '', { message: { imageMessage: { mimetype: 'image/png' } } })],
+  })
+  await started
+  try {
+    wa.ev.emit('messages.upsert', { type: 'notify', messages: [bareLottie('man-lottie-b', B)] })
+    a.onFrame(JSON.stringify(frame('stale-b', B, T('stale'), { time: NOW_S - 1 })))
+    await waitFor(() => logs.some(l => l.event === 'reject' && l.reason === 'human-takeover'), 'human-takeover reject')
+    assert.equal(wa.sends.length, 0)
+  } finally {
+    releaseDownload()
+    await a.idle()
+  }
+})
+
 test('late retry after a send timeout is skipped if the owner took over meanwhile', async () => {
   let rejectSend!: (e: Error) => void
   let attempts = 0
