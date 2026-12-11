@@ -38,6 +38,7 @@ Everything goes through `deploy/wa.sh`. Run `deploy/wa.sh help` for the command 
 | MaiBot file logs | Volume `maibot-wa_maibot-bots`, `/MaiMBot/bots/<id>/logs/app_*.log.jsonl` (DEBUG, JSON lines, 5 MiB per file, 30 files). The bot runtime's log for the current run is the largest recent file (small files belong to plugin runners): `docker compose exec maibot sh -c 'cd /MaiMBot/bots/*/logs && tail -n 50 "$(ls -S app_*.jsonl \| head -1)"'` (run from `deploy/`). Files in `/MaiMBot/logs` (volume `maibot-logs`) belong to the host process and stay empty unless host errors occur. Keep chat text from these files out of replies |
 | Docker logs | `docker logs` and `wa.sh logs` rotate across 5 files of 10 MB per service (`logging` in `compose.yml`, applied when the container is recreated) |
 | MaiBot WebUI | http://127.0.0.1:18001 |
+| MaiBot time zone | `TZ` in `compose.yml`, default `Asia/Hong_Kong`, so the bot tells local time. A `TZ` in the shell that runs `wa.sh` overrides it. The adapter logs UTC |
 | Large language model (LLM) | Runs on the host; containers reach it at `host.docker.internal` |
 
 Secrets file keys:

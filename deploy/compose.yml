@@ -10,7 +10,7 @@ services:
       dockerfile: Dockerfile.maibot
     # The LLM server runs on the host. Docker Desktop resolves host.docker.internal to the host over IPv4.
     environment:
-      - TZ=${TZ:-UTC}
+      - TZ=${TZ:-Asia/Hong_Kong}
       - MAIBOT_LEGACY_0X_UPGRADE_CONFIRMED=1
       - HTTP_HOST=0.0.0.0
       - HTTP_PROXY=${MAIBOT_HTTP_PROXY:-}
