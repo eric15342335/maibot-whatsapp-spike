@@ -51,7 +51,7 @@ test('hang then fail: exactly one retry, recorded as sent', async () => {
 })
 
 test('hang then succeed: real id recorded, no retry, later quote resolves', async () => {
-  const { wa, out, a, store, logs, emit } = setup({ sendTimeoutMs: 20 })
+  const { wa, out, a, store, logs, emit, mai } = setup({ sendTimeoutMs: 20 })
   const h = hangFirst(wa)
   await out(f1())
   h.d.resolve(msg('LATE1', A, 'secret body', { fromMe: true, participant: BOT }))
@@ -78,7 +78,7 @@ test('hang then succeed: real id recorded, no retry, later quote resolves', asyn
       message: { extendedTextMessage: { text: 'hi', contextInfo: { stanzaId: 'LATE1', participant: SELF_LID } } },
     }),
   ])
-  // A late result with no usable id leaves the record uncertain.
+  assert.ok(JSON.stringify(mai.frames.at(-1)).includes('"late-1"'), 'the quote reaches MaiBot as its own id')
 })
 
 test('late result without a usable id stays uncertain', async () => {
