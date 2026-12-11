@@ -85,12 +85,40 @@ This example shows how the pilot host connects MaiBot to its own embedding serve
 
 | Setting | Value |
 | --- | --- |
-| Provider base URL | `http://172.17.0.1:8090/v1` (use the IP address: images go only over HTTPS or to private IP addresses, patch 3) |
+| Provider base URL | `http://172.17.0.1:8090/v1` (MaiBot sends images only over HTTPS or to loopback, private or link-local addresses) |
 | Model | `embeddinggemma-2`, 768 dimensions |
 | `image_embedding` model `extra_params.image_embedding_input` | `[{"content": [{"type": "image_url", "image_url": {"url": "{data_uri}"}}]}]` |
 | `a_memorix.embedding.dimension` | `768` |
 
 After switching models, memory vectors must be rebuilt, and the sticker index refills itself in the background (4 stickers every `emoji.check_interval` minutes).
+
+## Upgrading MaiBot
+
+A new MaiBot pin can change its data for good. The move from 03347c9 to f24e0f9 migrates the bot database from schema v48 to v63, and the old version refuses to open it afterwards. It also drops the `expires_at` column from the host's `sessions.sqlite3`, which the old WebUI still expects. Back up the MaiBot volumes before the first start on a new pin.
+
+Backup (both services stopped; `down` keeps the volumes):
+
+```bash
+deploy/wa.sh down
+mkdir -p ~/maibot-backup
+for v in bots host data plugin-data plugins logs; do
+  docker run --rm -v "maibot-wa_maibot-$v:/v:ro" -v ~/maibot-backup:/b alpine tar -C /v -czf "/b/maibot-$v.tgz" .
+done
+```
+
+Restore (keep the old `maibot-core:<old pin>` images, so no rebuild is needed):
+
+```bash
+deploy/wa.sh down
+for v in bots host data plugin-data plugins logs; do
+  docker run --rm -v "maibot-wa_maibot-$v:/v" -v ~/maibot-backup:/b alpine \
+    sh -c "find /v -mindepth 1 -delete && tar -C /v -xzf /b/maibot-$v.tgz"
+done
+git checkout <commit before the upgrade> -- deploy/wa.sh deploy/Dockerfile.maibot deploy/compose.yml deploy/maibot_patches.py
+deploy/wa.sh up
+```
+
+The last `git checkout` switches the image tags back to the old pin. The WhatsApp volumes (`maibot-wa_wa-*`) are not part of the backup, so the pairing survives.
 
 ## A stopped bot is not a crash
 
