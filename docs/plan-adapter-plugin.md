@@ -1,16 +1,16 @@
 # Plan: run the WhatsApp adapter as a MaiBot adapter plugin
 
-Status: proposal, not started. Written 2026-12-12 against MaiBot dev f24e0f976 (host 1.4.10, plugin SDK 2.24.0).
+Status: proposal, not started. Written 2026-12-12 against MaiBot dev f24e0f976 (host 1.4.10, plugin SDK 2.24.0). Revised the same day after one review round (GPT-6.2 Sol xhigh and Opus 5.5); the review log is at the end.
 
 ## Why
 
-Today the adapter talks to MaiBot over the legacy maim_message websocket. MaiBot still supports that route, but only as a fallback. Every adapter that upstream bundles (QQ official, Telegram, WeChat) is now a plugin with `"plugin_type": "adapter"`, and the WebUI adapter panel lists only those plugins. So our adapter works but is invisible in the WebUI, has no settings form there, and depends on a route upstream no longer develops.
+Today the adapter talks to MaiBot over the legacy maim_message websocket. MaiBot still supports that route as a fallback, and the pinned tree does not say it will go away. But every adapter upstream bundles (QQ official, Telegram, WeChat) is a plugin with `"plugin_type": "adapter"`, and the WebUI adapter panel lists only those plugins. So our adapter works but is invisible in the WebUI, has no settings or status there, and sits on the route upstream's own adapters no longer use.
 
 Goals:
 
-- The adapter appears in the WebUI adapter panel with its connection status and a settings form.
-- Messages flow through MaiBot's plugin gateway, the route upstream maintains.
-- Nothing users see gets worse: same features, same tests passing, a clean rollback.
+- The adapter appears in the WebUI adapter panel with a live connection indicator and a settings form.
+- Messages flow through MaiBot's plugin gateway.
+- Nothing users see gets worse: same features, same tests passing, no duplicate or lost replies, and a rehearsed rollback.
 
 Non-goals: rewriting Baileys handling, publishing to the plugin market (possible later), new WhatsApp features.
 
@@ -18,96 +18,228 @@ Non-goals: rewriting Baileys handling, publishing to the plugin market (possible
 
 MaiBot paths are relative to the f24 `src/` tree.
 
-- The adapter panel filters `GET /api/webui/plugins/installed` to plugins whose manifest has `plugin_type == "adapter"` (`dashboard/src/routes/plugin-config/hooks/usePluginList.ts:219-221`). Connected websocket clients are never listed.
-- An adapter plugin is a `MaiBotPlugin` subclass with `on_load`, `on_unload` and `on_config_update`, plus a manifest validated by `plugin_runtime/runner/manifest_validator.py:618-644`.
-- Adapter plugins run in the "builtin" supervisor, a separate Python subprocess that talks to the host over msgpack on a Unix socket (32 MiB frame limit). There is no sandbox: Telegram's plugin runs `subprocess.run` and binds an aiohttp server on 127.0.0.1 (`plugins/built_in/telegram_adapter/avatar.py:41`).
-- Outbound: a method decorated with `@MessageGateway(route_type="duplex", platform="whatsapp", ...)` receives `(message, route, metadata)`. It returns `{"success": True, "external_message_id": ...}` or `{"success": False, "error": ...}`. On success the external id replaces MaiBot's internal `message_id` (`services/send_service.py:766-786`).
-- Inbound: `ctx.gateway.route_message(gateway_name, message, route_metadata, external_message_id, dedupe_key)` returns whether MaiBot accepted the message. The message's platform and account must match the route last declared with `ctx.gateway.update_state(gateway_name, ready, platform, account_id, scope, metadata)`.
-- The gateway message dict differs from our seglist frames:
-  - Media goes in `binary_data_base64`, not `data`.
-  - Files arrive outbound as a MaiBot download `url` (`platform_io/drivers/plugin_driver.py:140-151`), not base64.
-  - There is no ready-made seglist converter, so we write a small mapper.
-- The gateway carries sends only. There are no hooks for typing, read receipts, recall or edit. Telegram does typing through the `maisaka.replyer.before_request` hook.
-- Coexistence: an explicit plugin route always wins over the legacy driver for sends (`platform_io/manager.py:436`). Inbound messages from both routes are delivered and not deduplicated against each other, so only one route may be live at a time.
-- WebUI status: plugins can expose `ConfigWidget`s of kind `qrcode`, `status` or `action` (`plugin_runtime/config_widgets.py:15-25`). Telegram uses them for its status card.
+- **Panel listing.** The adapter panel filters `GET /api/webui/plugins/installed` to plugins whose manifest has `plugin_type == "adapter"` (`dashboard/src/routes/plugin-config/hooks/usePluginList.ts:219-221`). Its green dot means "plugin loaded", not "connected". A live indicator needs `runtime.set_status_badges` (`plugin_runtime/capabilities/components.py:97`).
+- **Plugin shape.** An adapter plugin is a `MaiBotPlugin` subclass with `on_load`, `on_unload` and `on_config_update`, plus a manifest validated by `plugin_runtime/runner/manifest_validator.py:618-644`.
+- **Where it runs.** Adapter plugins run in the "builtin" supervisor: a separate Python subprocess that talks to the host over msgpack on a Unix socket, with a 32 MiB frame limit. There is no sandbox. Telegram's plugin binds an aiohttp server on 127.0.0.1 (`plugins/built_in/telegram_adapter/avatar.py:41`). aiohttp is already a MaiBot dependency.
+- **Outbound.** A method decorated with `@MessageGateway(route_type="duplex", platform="whatsapp", timeout_ms=...)` receives `(message, route, metadata)`.
+  - The RPC timeout defaults to 60 s (`plugin_runtime/host/component_timeout.py:6`). A timeout counts as a failed send.
+  - The method returns `{"success": True, "external_message_id"?, "metadata"?}` or `{"success": False, "error"}`.
+  - When an external id is returned, MaiBot renames its stored message to it (`services/send_service.py:766-786`). When none is returned, MaiBot keeps its internal id.
+  - A failed send is not stored, and the reply tool reports failure to the planner, which may then reply again.
+- **Inbound.** `ctx.gateway.route_message(...)` returns `accepted`.
+  - The host accepts only messages whose platform and account match the route last declared with `ctx.gateway.update_state(...)`. If the gateway is not ready, the message is rejected (`plugin_runtime/host/supervisor.py:1915-1923`).
+  - `accepted` means the host has scheduled delivery, not that the message is stored. Dedupe is in memory, 300 s, per driver.
+  - The host converter keeps `message_info.additional_config` (`plugin_runtime/host/message_utils.py:533`), so the manual-self fields of patch 2 survive.
+- **Message dict.** The gateway message dict differs from our seglist frames:
+  - Image, emoji and voice bytes go in `binary_data_base64`.
+  - File bytes go in `file.data.base64`.
+  - `at` is `data.target_user_id`. A native quote is a `reply` segment with `data.target_message_id`; `reply_to` is only a context anchor.
+  - Outbound, `message_info.user_info` is the bot itself. The DM target is in `additional_config.platform_io_target_user_id`.
+  - Outbound files carry a MaiBot download `url`, built from MaiBot's advertised base URL (`platform_io/drivers/plugin_driver.py:140-151`).
+- **No extra hooks.** The gateway carries sends only: no typing, read receipts, recall or edit.
+- **Coexistence.** An explicit plugin route wins over the legacy driver for sends. An unregistered or unresolved gateway can fall back to legacy while `bot.platforms` lists WhatsApp (`platform_io/manager.py:430-489`). Inbound messages from both routes are delivered and not deduplicated against each other, so only one route may carry traffic at a time.
+- **Session ids.** These do not depend on the route as long as platform, account and scope (`None`) stay the same (`common/utils/utils_session.py:32`).
 
 ## Options
 
 | Option | What it is | Verdict |
 | --- | --- | --- |
 | A. Bridge plugin | A small Python plugin inside MaiBot. The Bun adapter stays its own container and connects to the plugin over loopback. | **Recommended** |
-| B. Plugin spawns Bun | The plugin starts the Bun adapter as a child process inside the MaiBot container. | Rejected. Bun and node_modules would have to go into the MaiBot image, and every plugin reload or config save would restart the WhatsApp socket. No upstream adapter does this. |
-| C. Port to Python | Rewrite the adapter on a Python WhatsApp library. | Rejected. There is no maintained Python equivalent of Baileys, and it throws away 200+ tested behaviours. |
+| B. Plugin spawns Bun | The plugin starts the Bun adapter as a child process inside the MaiBot container. | Rejected. Bun and node_modules would join the MaiBot image, and the WhatsApp socket's life would be tied to plugin reloads and `/offline`. It is possible but buys nothing over A. |
+| C. Port to Python | Rewrite the adapter on a Python WhatsApp library. | Rejected. There is no maintained Python equivalent of Baileys. |
 
 ## Design (option A)
 
 ```
 WhatsApp <-> Bun adapter (container, Baileys, store, queues)
-               |  loopback websocket, token, today's frame shape + send acks
+               |  loopback websocket: today's message frames + hello, state, results, cancel
              WhatsApp bridge plugin (MaiBot builtin runner, Python)
                |  ctx.gateway.route_message / @MessageGateway / update_state
              MaiBot host
 ```
 
-- **Who listens.** The plugin binds a websocket server on 127.0.0.1 (aiohttp, already in MaiBot's environment, so no new deps). The adapter stays a client: `MAIBOT_URL` points at the plugin instead of `/maim/<id>/ws`. The adapter's reconnect, heartbeat and fatal-close logic in `src/maibot.ts` stays as it is. The two containers already share a network namespace (`network_mode: service:maibot`), so loopback works and nothing new is published.
-- **Frame shape.** The bridge speaks today's seglist frames. The plugin maps them to and from the gateway dict in Python. This keeps `src/translate.ts` and most of the 208 Node tests unchanged. A later phase may move the mapping into the adapter, but only if it pays off.
-- **Send acks (new).** The plugin's gateway method has to return a real result, so the bridge gains one frame type: `{"type": "send_result", "message_id", "success", "external_message_id"?, "error"?}`. The adapter sends it after Baileys accepts or refuses the send. Late sends, pacing and takeover checks keep their logic but now report an outcome. MaiBot stops counting rejected replies as sent, which fixes the limitation recorded in `README.md`.
-- **Message ids.** On success the adapter returns the `wa1|...` key of the stanza it sent, so MaiBot's own-send ids become the same keys it already sees on inbound messages. `store.ownActual` stays for one release so replies to older MaiBot ids still resolve.
-- **Readiness.** The adapter sends a `state` frame on `whatsapp-open` and on close. The plugin turns these into `update_state(ready, platform="whatsapp", account_id=<bot jid>)`. While the adapter is down the gateway is not ready, so MaiBot fails sends fast instead of writing to a dead socket.
-- **Read receipts** move from "frame written" to "route_message returned accepted", a truer signal.
-- **Files.** The plugin fetches the outbound file from MaiBot's download URL over loopback, enforces the 8 MiB cap, and hands base64 to the adapter in today's `file` segment. The `SENDER_*` blocks of patch 8 (legacy sender only) are dropped. The `FILES_*` blocks (8 MiB and empty refusals in `FileService.send`) stay.
-- **Settings form** (`PluginConfigBase`): enabled, listen port, bridge token (password widget), send timeout. A status widget shows the WhatsApp connection, the account and the last error. The token is stored in plaintext in the plugin config, as for every plugin. That is acceptable because the socket is loopback only.
-- **Install.** `Dockerfile.maibot` copies the plugin into `src/plugins/built_in/whatsapp_adapter` in our patched image. It ships and rolls back with the image, and its config persists in the existing config volume (`config/builtin_plugins/`). The alternative, the third-party `plugins/` volume, would need a separate copy step on every deploy.
+### Connection and modes
+
+- **Who listens.** The plugin binds a websocket server on 127.0.0.1 with aiohttp (`max_msg_size` set explicitly; the 4 MiB default is too small). The adapter stays a client. The containers already share a network namespace, so nothing new is published.
+- **Two modes.** The adapter supports two modes, chosen by the URL form: `legacy` (`/maim/<id>/ws`, as today) and `plugin` (`/wa-bridge`, loopback only, strictly validated). Rollback is a URL change, not a code change.
+- **Token.** The bridge token comes from the external secret file through `deploy/.env` and the MaiBot container's environment. It is not a WebUI field: the config endpoints return field values in plaintext, and editing the token live would drop the adapter.
+- **Close codes.** Auth failure closes with 1008, which stops the adapter (fatal, as today). A plugin reload or unload closes with 1012 ("service restart"), and the adapter reconnects.
+
+### Bridge protocol
+
+Message frames keep today's seglist shape, so `src/translate.ts` and most Node tests stay. The plugin maps them to and from the gateway dict in Python. New control frames, each versioned and correlated by id:
+
+| Frame | Direction | Purpose |
+| --- | --- | --- |
+| `hello` | adapter → plugin, on **every** connect | Protocol version, account JID, WhatsApp connection state. The plugin answers with its instance id. |
+| `state` | adapter → plugin | WhatsApp socket opened or closed. |
+| `inbound_result` | plugin → adapter | `accepted`, `refused` or `unknown` for one inbound message. |
+| `send` | plugin → adapter | An outbound frame plus its correlation id and absolute deadline. |
+| `send_result` | adapter → plugin | One outcome from the table below. |
+| `cancel` | plugin → adapter | Drop a queued send that has not been handed to Baileys. |
+
+### Readiness
+
+- The gateway is ready when three things hold: the bridge is authenticated, `hello` has arrived, and the WhatsApp socket is connected.
+- Ready does not wait for `whatsapp-open`, which follows the group membership checks. Inbound and private traffic must keep flowing in that window, as today. Per-group send gating stays in Bun.
+- The plugin calls `update_state(ready=False)` when the socket closes and in `on_unload`. It ignores the close of a stale socket after a newer one has connected.
+- While not ready, sends may resolve to the legacy driver, which has no adapter connected. Phase 0 checks that this fails fast and does not hang.
+
+### Send outcomes
+
+The core rule: **report failure only when the adapter guarantees the message will never be sent.** Otherwise the planner may reply again and the user sees the answer twice.
+
+| Situation | Adapter result | Gateway result |
+| --- | --- | --- |
+| Baileys confirmed the send | `sent` + stanza key | success; stanza key in `metadata` |
+| Refused before reaching Baileys: takeover, queue full, rate cap, stale, invalid file, deadline passed, WhatsApp not open | `refused` + reason code | failure with that code |
+| Handed to Baileys, no confirmation (timeout, socket drop) | `unknown` | success with `metadata.uncertain = true`, logged (same as today's "written = sent") |
+| No result by deadline + grace | none | success, uncertain, logged |
+
+How deadlines and bridge loss are handled:
+
+- **One deadline.** The plugin sets a deadline below the decorator's `timeout_ms`. That deadline covers file fetch, queue wait, pacing and the send. The adapter checks it immediately before every Baileys call, including its one retry. After the deadline the adapter will not send, so a late post after a reported failure cannot happen.
+- **Bridge loss.** Pending sends survive a reconnect to the same plugin instance; results are reported on the new socket. If the new `hello` answer shows a different instance id (plugin reload or restart), the adapter drops every send not yet handed to Baileys.
+- **Reply loop.** The reply tool stops sending later segments after a failure. That is acceptable for `refused`. Patch 1 treats the `takeover` reason as "already answered" so the planner does not retry it.
+- **Latency.** The planner now waits for adapter pacing on each segment. Measure the delay in the rehearsal and set `timeout_ms` from it.
+
+### Message ids
+
+MaiBot keeps its own internal ids. The gateway result carries the stanza key in `metadata`, not in `external_message_id`. This keeps `store.replyTarget` and `ownActual` correct, keeps quotes working across cutover and rollback, and needs no change to patches 1 and 7. The pre-send stanza reservation and `isOwnActual` echo handling stay as they are.
+
+### Inbound and receipts
+
+- The adapter keeps marking a message seen before forwarding it. That is at-most-once delivery, the same loss window as today. A durable acceptance point is out of scope.
+- Read receipts move from "frame written" to `inbound_result: accepted`. The existing exclusions stay: no receipts for manual-self messages, broadcast lists, or when receipts are disabled.
+
+### Mapper contract
+
+The plugin's mapper is the riskiest new code, so its contract is written down and covered by fixtures:
+
+- Inbound:
+  - top-level `account_id`, `scope = None`, timestamps in seconds;
+  - `at` mapped to `data.target_user_id`;
+  - a `reply` segment mapped to `data.target_message_id`;
+  - image, emoji and voice bytes in `binary_data_base64`;
+  - file bytes in `file.data.base64`, or metadata only.
+- Outbound:
+  - the DM target is read from `additional_config.platform_io_target_user_id` into `receiver_info.user_info.user_id`, never from the sender field;
+  - only a `reply` segment becomes a WhatsApp quote, never `reply_to`;
+  - `at` is read from `data.target_user_id`.
+- Fixtures: a group message, an ordinary DM, a broadcast-list DM, a manual owner message, a reply that deliberately has no native quote, and each media type at its size limit.
+
+### Files
+
+The plugin fetches outbound files itself:
+
+- It ignores the URL's origin and fetches the transfer path from a fixed loopback origin (127.0.0.1:8001).
+- It uses no proxy (`trust_env=False`) and follows no redirects.
+- It streams with the 8 MiB cap and a timeout.
+- The one-file, empty-file, length and blocked-extension checks stay in the adapter.
+
+Websocket limits are set per direction: about 24 MiB toward the plugin (a 16 MiB voice note is about 21.3 MiB as base64) and about 12 MiB toward the adapter. Both are under the 32 MiB IPC frame. Large base64 encoding runs in a thread.
+
+### WebUI
+
+- A status badge (`set_status_badges`) on the adapter list shows connected or disconnected.
+- A status widget shows details: account, WhatsApp state, last error.
+- The settings form holds only non-secret fields, such as enabled and listen port.
+- The send timeout is fixed in code, because the decorator sets the RPC timeout.
+
+### Install
+
+- `Dockerfile.maibot` copies `deploy/maibot-plugin/` into `src/plugins/built_in/whatsapp_adapter` in our patched image, so the plugin ships and rolls back with the image.
+- Its config lives in the bot instance's `config/builtin_plugins/` (persisted). `apply_overrides` sets plugin config only after the plugin has created it.
+- Installing into the third-party `plugins/` volume would also work, because adapter plugins run in the builtin supervisor either way. It is not chosen because the image copy keeps plugin and patches versioned together.
+- `/offline` and `/online` will unload and reload the plugin. The adapter reconnects (close 1012).
 
 ## Patches after the move
 
 | Patch | Route-dependent? | Action |
 | --- | --- | --- |
-| 1, 7 reply fallback and anchoring | No (`reply.py`) | Keep. Re-run tests on the plugin route. Ids become `wa1|` keys, so check the anchor logic. |
-| 2 manual self | Needs `additional_config.wa_manual_self` and `platform_io_target_user_id` to survive gateway dict → SessionMessage | **Verify first (spike).** If they are dropped, the mapper or a small patch must carry them. |
-| 4 typing time | No | Keep. Optionally add real WhatsApp "typing..." presence through the `before_request` hook later. |
+| 1, 7 reply fallback and anchoring | No | Keep. Internal ids are unchanged, so the anchor logic holds. Add: treat the `takeover` refusal as answered. |
+| 2 manual self | No; fields survive (`message_utils.py:533`) | Keep. We configure no adapter allow/deny policy. Add a test that an owner DM passes with no policy. Document that a private allowlist would need an owner exception, because the sender of a manual owner DM is the bot's own JID. |
+| 4 typing time | No | Keep. Real "typing..." presence through the `before_request` hook is a possible later addition. |
 | 5 sanitizer, 6 stored text | No | Keep. |
-| 8 file bytes | `SENDER_*` legacy only; `FILES_*` both | Drop `SENDER_*`, keep `FILES_*`. |
+| 8 file bytes | `SENDER_*` legacy only; `FILES_*` both | Keep both until cleanup (phase 7), so legacy rollback still sends files. |
 
 ## Phases
 
-Each phase ends with the Node check, the core gate and lint passing, and lands as small Conventional Commits. Phases 2 to 5 go through the Codex review step in `AGENTS.md` (the owner picks reviewer and round counts).
+Each phase ends with the Node check, the core gate and lint passing, and lands as small Conventional Commits. The lint commands and the maibot image build context must include `deploy/maibot-plugin/`. Phases 1 to 5 go through the Codex review step in `AGENTS.md`; the owner picks reviewer and round counts.
 
-0. **Spike (throwaway, local core image only).** A minimal plugin that loads, appears in the panel, calls `update_state`, routes one inbound message carrying `wa_manual_self`, and logs one outbound dict, including a file and a reply. Go/no-go questions:
-   - Does `additional_config` survive?
-   - What exact outbound dict arrives for quotes and mentions?
-   - Does `external_message_id` break patches 1 and 7?
-   - Does a plugin reload drop the bridge cleanly?
-   Record the answers in `docs/notes.md`.
-1. **Plugin skeleton.** Manifest, config model, status widget, the websocket server with token check, readiness from `state` frames. Python unit tests with a fake `ctx`.
-2. **Inbound.** Seglist → gateway dict mapper, `route_message`, dedupe key = message key, receipts after accepted. Port `test_manual_self` and `test_reply_fallback` frame builders.
-3. **Outbound.** Gateway dict → seglist mapper, `send_result` acks in the adapter (`src/adapter.ts`, `src/maibot.ts`), the `wa1|` external id, timeout handling. Node tests for acks and late sends. Rework `test_core_integration` to run on the plugin driver.
-4. **Files.** URL fetch in the plugin, drop the patch 8 `SENDER_*` blocks, port `test_outbound_send`.
+0. **Spike (throwaway, local only).**
+   - One real integration case: the plugin loaded by the real runner, the bridge connected to a fake WhatsApp, one inbound and one outbound message through the host.
+   - Answer:
+     - Exact outbound dicts for a quote, a mention, a file and a DM.
+     - Does a result with only `metadata` keep the internal id?
+     - Does a reload close cleanly with 1012?
+     - What pacing delay does the planner see?
+   - Record the answers in `docs/notes.md`.
+1. **Plugin skeleton.** Manifest, config model, status badge and widget, websocket server with token check, `hello` and `state`, readiness rules. Python unit tests with a fake `ctx`.
+2. **Inbound.** The inbound mapper, `route_message`, `inbound_result`, receipts after acceptance, dedupe key = message key. A parity test builds the same frame through the legacy path and the plugin path and compares the resulting `SessionMessage`.
+3. **Outbound.**
+   - The outbound mapper.
+   - `send`, `send_result` and `cancel` in the adapter (`src/adapter.ts`, `src/maibot.ts`), with deadlines and the outcome table.
+   - The patch 1 takeover handling.
+   - Tests for a lost result, plugin reload with queued sends, late sends, and refusals.
+   - Run `test_core_integration` on both drivers.
+4. **Files.** URL fetch with origin pinning, limits per direction, tests at each media size limit.
 5. **Deploy wiring.**
-   - `Dockerfile.maibot`: copy the plugin.
-   - `configure_maibot.py`: plugin config, keep `maim_message` enabled for rollback.
-   - `.env`: the new `MAIBOT_URL` form.
-   - `wa.sh`: change `wait_maibot` to wait for the plugin's listen line.
-   - Update the docs: README, `docs/notes.md` contract table, `deploy/AGENTS.md`.
+   - `Dockerfile.maibot` copy and build context.
+   - The bridge token in the secret flow and compose env.
+   - `configure_maibot.py` writes the plugin config and keeps `maim_message` enabled.
+   - `.env`: the `MAIBOT_URL` mode.
+   - `wa.sh`: keep the host startup wait, then wait for the bridge handshake after config.
+   - Docs: README, `docs/notes.md` contract table, `deploy/AGENTS.md`.
 6. **Cutover.**
-   - Rehearse on a copy of the production volumes, as for the f24 upgrade.
-   - Back up the volumes, deploy, and check that the panel shows the adapter as online.
-   - Check that live group and private messages, a quote, a file and an owner manual message all work.
-   - Rollback: point `MAIBOT_URL` back to `/maim/<id>/ws` and use the previous image. Both are kept for one week.
-7. **Cleanup (after a quiet week).** Remove the legacy-only code paths and tests, including `ownActual` for old MaiBot ids if no longer hit. Set `maim_message.enabled = false`.
+   - Before the first build, retag the current images (for example `maibot-core:f24e0f9-wa-legacy` and `maibot-wa-adapter:legacy`). Save the matching compose file, `wa.sh` and env.
+   - Rehearse on a copy of the production volumes, with a fake link or a separate test WhatsApp account; never run the production session twice.
+   - Rehearse the rollback too: set the plugin's enabled to false, point `MAIBOT_URL` back at `/maim/<id>/ws`, and `wa.sh up`. Then verify a DM, a quote and a file on the legacy path.
+   - Then back up, deploy, and check:
+     - the badge shows connected;
+     - a group message, a DM, a quote, a file and an owner manual message all work;
+     - no duplicate replies appear in an hour of traffic.
+   - Keep the rollback images and files for one week.
+7. **Cleanup (after a quiet week).** Remove legacy mode, the patch 8 `SENDER_*` blocks and the legacy-only tests. Set `maim_message.enabled = false`. Until then both paths stay in the test suite.
+
+Later, optional: hand inbound files to MaiBot by reference (`adapter.files.resolve`) instead of base64, so the database stops growing with file bytes.
 
 ## Effort and risk
 
-- Size: a Python plugin of about 500 to 700 lines plus tests, about 150 changed lines in the adapter, and small deploy changes. Roughly 4 to 6 working sessions including reviews and the rehearsed cutover.
+- Size: a Python plugin of about 700 to 900 lines plus tests, about 400 changed lines in the adapter (modes, control frames, deadlines, cancel), and small deploy changes. Roughly 6 to 8 working sessions, including reviews and the rehearsed cutover.
 - Risks:
-  - The plugin SDK is younger than the maim_message protocol and may change between upstream commits. Each MaiBot upgrade then also checks the manifest version range and the gateway API.
-  - Patch 2 depends on `additional_config` surviving the gateway route, which is unverified until phase 0.
-  - Plugin reloads from the WebUI restart the bridge server. The adapter reconnects, but messages in flight during a reload need a test.
-  - Gateway calls have an RPC timeout, so the slowest paced send must fit inside it.
+  - **SDK churn.** The plugin SDK is younger than the maim_message protocol and may change between upstream commits. Each MaiBot upgrade then also checks the manifest version range and the gateway API.
+  - **Send outcomes.** The outcome table is the main defence against duplicate replies. If MaiBot changes how a failed send is handled, revisit it.
+  - **Inbound loss window.** It stays as wide as today (at-most-once).
 
 ## Decisions for the owner
 
-1. Go ahead with option A (bridge plugin), and start with the phase 0 spike?
+1. Go ahead with option A, starting with the phase 0 spike?
 2. Install the plugin inside our patched image (recommended) or into the third-party `plugins/` volume?
-3. Ack semantics: report a send as failed when Baileys refuses it or when it cannot be sent before the timeout (recommended), or keep "written = sent"?
-4. In scope or later: WhatsApp pairing by QR code in the WebUI (the `qrcode` widget exists), and real "typing..." presence.
+3. Send outcomes: report failure only for guaranteed non-sends and treat unknown results as sent (recommended), or report every timeout as a failure (risk of duplicate replies)?
+4. In scope or later: WhatsApp pairing by QR code in the WebUI, real "typing..." presence, and inbound files by reference.
+
+## Review log (round 1)
+
+Reviewers: GPT-6.2 Sol (xhigh, Codex) and Opus 5.5. Both said "proceed after listed fixes". Reports: `logs/reviews/plugin-plan-sol.md` and `plugin-plan-opus.md` (local, not committed).
+
+Accepted:
+
+- Sends posting after a reported failure (both, high): one deadline, the outcome table, `cancel`, the instance id on reconnect.
+- Readiness only on `whatsapp-open` (both, high): `hello` on every connect, ready on socket open, ready false on close and unload.
+- `external_message_id` breaking quotes of new bot replies (both, high): keep internal ids, put the stanza key in metadata. Sol's simpler fix was chosen over Opus's (store the acked id in `replyTarget`), because it needs no store change and survives rollback.
+- Rollback not real (both, high): retag images, dual-mode adapter, keep `SENDER_*` until cleanup, rehearse rollback, never run the production session twice.
+- Inbound ack contract (Sol high, Opus medium): `inbound_result`, receipt exclusions kept, at-most-once stated.
+- Mapper contract (Sol): written down with fixtures.
+- Owner DM and adapter policy (Sol): no policy configured; test plus documented caveat.
+- File URL and websocket size limits (both): origin pinning, no proxy, no redirects, limits per direction, aiohttp `max_msg_size`.
+- Startup, token and close codes (both): two modes, secret flow, 1012 on reload, `wa.sh` wait order.
+- Real runner test in phase 0, both paths in the suite until cleanup, lint and build context (Sol, Opus).
+- Status badge for the list (Sol).
+- Takeover refusal in patch 1 and pacing latency (Opus).
+- Spike question on `additional_config` already answered (Opus): replaced by a parity test.
+- Fact fixes and narrower claims about upstream direction and option B (both).
+- Effort raised (Opus).
+- Inbound files by reference listed as a later option (Opus).
+
+Rejected: none.
