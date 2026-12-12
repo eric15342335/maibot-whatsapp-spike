@@ -1,0 +1,20 @@
+{
+  "manifest_version": 2,
+  "id": "local.whatsapp-adapter",
+  "version": "0.1.0",
+  "name": "WhatsApp adapter",
+  "description": "Bridges the Bun WhatsApp adapter into MaiBot's plugin gateway over a loopback websocket.",
+  "author": {"name": "maibot-whatsapp-adapter", "url": "https://example.invalid"},
+  "license": "UNLICENSED",
+  "urls": {"repository": "https://example.invalid"},
+  "plugin_type": "adapter",
+  "host_application": {"min_version": "1.4.0", "max_version": "1.4.99"},
+  "sdk": {"min_version": "2.24.0", "max_version": "2.24.99"},
+  "dependencies": [
+    {"type": "python_package", "name": "aiohttp", "version_spec": ">=3.14,<4"},
+    {"type": "python_package", "name": "qrcode", "version_spec": ">=8,<9"},
+    {"type": "python_package", "name": "pillow", "version_spec": ">=12.3"}
+  ],
+  "capabilities": ["gateway.route_message", "gateway.update_state", "runtime.set_status_badges"],
+  "i18n": {"default_locale": "zh-CN", "supported_locales": ["zh-CN"]}
+}
