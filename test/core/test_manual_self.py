@@ -421,7 +421,7 @@ def test_maibot_patches_script_is_idempotent_on_target_tree(tmp_path: Path) -> N
     spec.loader.exec_module(mod)
 
     src_root = Path(os.environ.get("MAIBOT_ROOT", "/opt/MaiBot"))
-    targets = [mod.REPLY, mod.BOT, mod.PROCESSOR, mod.RUNTIME, mod.ENGINE, mod.SEND, mod.SENDER, mod.FILES]
+    targets = [mod.REPLY, mod.BOT, mod.PROCESSOR, mod.RUNTIME, mod.ENGINE, mod.SEND, mod.SENDER, mod.FILES, mod.DRIVER]
     for rel in targets:
         dst = tmp_path / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -442,7 +442,7 @@ def test_a_late_patch_mismatch_leaves_every_file_untouched(tmp_path: Path) -> No
     spec.loader.exec_module(mod)
 
     src_root = Path(os.environ.get("MAIBOT_ROOT", "/opt/MaiBot"))
-    targets = [mod.REPLY, mod.BOT, mod.PROCESSOR, mod.RUNTIME, mod.ENGINE, mod.SEND, mod.SENDER, mod.FILES]
+    targets = [mod.REPLY, mod.BOT, mod.PROCESSOR, mod.RUNTIME, mod.ENGINE, mod.SEND, mod.SENDER, mod.FILES, mod.DRIVER]
     for rel in targets:
         dst = tmp_path / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -469,7 +469,7 @@ def test_a_duplicated_replacement_block_is_not_already_patched(tmp_path: Path) -
     spec.loader.exec_module(mod)
 
     src_root = Path(os.environ.get("MAIBOT_ROOT", "/opt/MaiBot"))
-    targets = [mod.REPLY, mod.BOT, mod.PROCESSOR, mod.RUNTIME, mod.ENGINE, mod.SEND, mod.SENDER, mod.FILES]
+    targets = [mod.REPLY, mod.BOT, mod.PROCESSOR, mod.RUNTIME, mod.ENGINE, mod.SEND, mod.SENDER, mod.FILES, mod.DRIVER]
     for rel in targets:
         dst = tmp_path / rel
         dst.parent.mkdir(parents=True, exist_ok=True)

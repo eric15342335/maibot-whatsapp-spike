@@ -76,6 +76,18 @@ keeps only the `file_ref`. For a WhatsApp chat, `files_send` refuses an empty fi
 the model sees. A WhatsApp send whose frame holds more than one file (checked before any bytes are read), or whose
 file is empty, over the limit or unreadable, raises, so the driver marks it failed instead of sent. The API Server
 fallback never carries file bytes: a WhatsApp frame with a file fails there. Other platforms behave as upstream.
+
+Patch 9, interrupted WhatsApp sends (`platform_io/drivers/plugin_driver.py`): When the WhatsApp bridge plugin stops or
+reloads while a gateway call is running, the runner answers `E_SHUTTING_DOWN` with "调用已取消" (see
+`_managed_plugin_request` in `plugin_runtime/runner/runner_main.py`), which reaches the driver as a raised RPC error.
+The reply may already be with WhatsApp, so for platform `whatsapp` the driver now records it as sent, with `uncertain`
+and `wa_interrupted` in the receipt metadata, instead of failed. Otherwise the planner could send the same reply
+again. A call refused before it ran ("正在停止，拒绝新调用") and every other platform stay failed.
+
+Patch 10, unique outbound message ids (`services/send_service.py`): MaiBot named an outbound message
+`send_api_<epoch ms>`, so two replies built in the same millisecond for different chats got the same id, and the
+outbound tracker refused the second one while the first was still in flight. The id now ends in 8 random hex
+characters. Nothing in MaiBot parses these ids, and the adapter's id check allows the suffix.
 """
 
 # ruff: noqa: E501, RUF001, RUF002  The blocks below match MaiBot's own lines and Chinese punctuation exactly.
@@ -97,6 +109,9 @@ OWN_TEXT_MARKER = "WA adapter patch: stored text without the quote"
 SENDER = "src/chat/message_receive/uni_message_sender.py"
 FILES = "src/files/service.py"
 FILE_BYTES_MARKER = "WA adapter patch: outbound file bytes"
+DRIVER = "src/platform_io/drivers/plugin_driver.py"
+INTERRUPTED_MARKER = "WA adapter patch: interrupted WhatsApp send"
+SEND_ID_MARKER = "WA adapter patch: unique outbound message id"
 
 SANITIZE_IMPORT_OLD = """import json
 import traceback
@@ -649,6 +664,54 @@ ENGINE_AFTER_PLANNER_NEW = f"""                            if getattr(self._runt
 """
 
 
+INTERRUPTED_OLD = """        except Exception as exc:
+            return DeliveryReceipt(
+                internal_message_id=message.message_id,
+                route_key=route_key,
+                status=DeliveryStatus.FAILED,
+                driver_id=self.driver_id,
+                driver_kind=self.descriptor.kind,
+                error=str(exc),
+            )
+"""
+INTERRUPTED_NEW = f"""        except Exception as exc:
+            # {INTERRUPTED_MARKER}: the call was running when the plugin stopped, so it may have been sent.
+            if (
+                route_key.platform == "whatsapp"
+                and getattr(exc, "code", None) == "E_SHUTTING_DOWN"
+                and "调用已取消" in str(exc)
+            ):
+                return DeliveryReceipt(
+                    internal_message_id=message.message_id,
+                    route_key=route_key,
+                    status=DeliveryStatus.SENT,
+                    driver_id=self.driver_id,
+                    driver_kind=self.descriptor.kind,
+                    metadata={{"uncertain": True, "wa_interrupted": True}},
+                )
+            return DeliveryReceipt(
+                internal_message_id=message.message_id,
+                route_key=route_key,
+                status=DeliveryStatus.FAILED,
+                driver_id=self.driver_id,
+                driver_kind=self.descriptor.kind,
+                error=str(exc),
+            )
+"""
+
+SEND_ID_IMPORT_OLD = """import hashlib
+import time
+"""
+SEND_ID_IMPORT_NEW = """import hashlib
+import secrets
+import time
+"""
+SEND_ID_OLD = """    message_id = f"send_api_{int(current_time * 1000)}"
+"""
+SEND_ID_NEW = f"""    message_id = f"send_api_{{int(current_time * 1000)}}_{{secrets.token_hex(4)}}"  # {SEND_ID_MARKER}
+"""
+
+
 def _apply_blocks(
     texts: dict[Path, str], path: Path, rel: str, marker: str, replacements: list[tuple[str, str, str]]
 ) -> None:
@@ -758,6 +821,16 @@ def patch(root: Path) -> None:
             (SENDER_LEGACY_OLD, SENDER_LEGACY_NEW, "sender_legacy"),
             (SENDER_FALLBACK_OLD, SENDER_FALLBACK_NEW, "sender_fallback"),
         ],
+    )
+    _apply_blocks(
+        texts, root / DRIVER, DRIVER, INTERRUPTED_MARKER, [(INTERRUPTED_OLD, INTERRUPTED_NEW, "gateway_error")]
+    )
+    _apply_blocks(
+        texts,
+        root / SEND,
+        SEND,
+        SEND_ID_MARKER,
+        [(SEND_ID_IMPORT_OLD, SEND_ID_IMPORT_NEW, "send_id_import"), (SEND_ID_OLD, SEND_ID_NEW, "send_id")],
     )
     for path, text in texts.items():
         path.write_text(text, encoding="utf-8", newline="\n")
