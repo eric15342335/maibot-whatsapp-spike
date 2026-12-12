@@ -85,3 +85,32 @@ def test_typo_config_path_is_the_one_maibot_reads() -> None:
     want = resolve_plugin_config_path(builtin_plugin_root() / "chinese_typo")
     assert want == (get_instance_root() / TYPO).resolve()
     assert TYPO in OVERRIDES
+
+
+WA = _module.PLUGIN_CONFIG
+with_link_mode = _module.with_link_mode
+
+
+def test_link_mode_turns_the_bridge_plugin_on_and_off(tmp_path: Path) -> None:
+    """wa.sh passes the link mode; plugin mode enables the bridge plugin and legacy mode disables it again."""
+    (tmp_path / WA).parent.mkdir(parents=True)
+    (tmp_path / WA).write_text('[plugin]\nenabled = false\nconfig_version = "0.1.0"\n', encoding="utf-8")
+    assert apply(tmp_path, with_link_mode(tmp_path, {}, "plugin")) == [f"{WA}.plugin.enabled: False -> True"]
+    assert apply(tmp_path, with_link_mode(tmp_path, {}, "plugin")) == []
+    assert apply(tmp_path, with_link_mode(tmp_path, {}, "legacy")) == [f"{WA}.plugin.enabled: True -> False"]
+    assert tomllib.loads((tmp_path / WA).read_text(encoding="utf-8"))["plugin"]["config_version"] == "0.1.0"
+
+
+def test_link_mode_without_the_plugin_config(tmp_path: Path) -> None:
+    """Legacy mode leaves a missing plugin config alone; plugin mode stops, since MaiBot never loaded the plugin."""
+    assert not with_link_mode(tmp_path, {}, "legacy")
+    assert not with_link_mode(tmp_path, {}, None)
+    with pytest.raises(SystemExit, match=r"whatsapp_adapter/config\.toml is missing"):
+        apply(tmp_path, with_link_mode(tmp_path, {}, "plugin"))
+    assert not (tmp_path / WA).exists()
+
+
+def test_bridge_plugin_config_path_is_the_one_maibot_reads() -> None:
+    assert (
+        resolve_plugin_config_path(builtin_plugin_root() / "whatsapp_adapter") == (get_instance_root() / WA).resolve()
+    )

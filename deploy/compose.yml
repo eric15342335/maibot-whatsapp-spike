@@ -12,13 +12,14 @@ services:
     environment:
       - TZ=${TZ:-Asia/Hong_Kong}
       - MAIBOT_LEGACY_0X_UPGRADE_CONFIRMED=1
+      - WA_BRIDGE_TOKEN=${WA_BRIDGE_TOKEN:-} # the bridge plugin's token, passed in by wa.sh in plugin mode only
       - HTTP_HOST=0.0.0.0
       - HTTP_PROXY=${MAIBOT_HTTP_PROXY:-}
       - HTTPS_PROXY=${MAIBOT_HTTPS_PROXY:-}
       - ALL_PROXY=${MAIBOT_ALL_PROXY:-}
       - NO_PROXY=${MAIBOT_NO_PROXY:-127.0.0.1,localhost,host.docker.internal,172.17.0.1} # 172.17.0.1: embed and New API on docker0
     ports:
-      - "0.0.0.0:18001:8001" # WebUI and maim gateway
+      - "0.0.0.0:18001:8001" # WebUI and maim gateway. The bridge plugin listens on 127.0.0.1:8095 only and is not published.
     volumes:
       - maibot-data:/MaiMBot/data
       - maibot-plugin-data:/MaiMBot/data/plugins

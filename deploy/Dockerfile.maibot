@@ -2,3 +2,6 @@
 FROM maibot-core:f24e0f9
 COPY maibot_patches.py /tmp/maibot_patches.py
 RUN /MaiMBot/.venv/bin/python /tmp/maibot_patches.py /MaiMBot && rm /tmp/maibot_patches.py
+# The WhatsApp bridge plugin (docs/bridge-protocol.md) ships in the image as a built-in adapter plugin.
+# It stays disabled until wa.sh apply enables it in plugin mode.
+COPY maibot-plugin/whatsapp_adapter /MaiMBot/src/plugins/built_in/whatsapp_adapter

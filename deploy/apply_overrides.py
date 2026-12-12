@@ -4,6 +4,7 @@ Only listed keys change, and a file is written only when a value differs, so run
 A listed key missing from the live file stops the run before anything is written: MaiBot renamed or removed it.
 """
 
+import os
 import sys
 import tomllib
 from pathlib import Path
@@ -12,6 +13,17 @@ from typing import Any
 import tomlkit
 
 OVERRIDES = Path(__file__).with_name("maibot_overrides.toml")
+PLUGIN_CONFIG = "config/builtin_plugins/whatsapp_adapter/config.toml"
+
+
+def with_link_mode(bot_dir: Path, overrides: dict[str, Any], mode: str | None) -> dict[str, Any]:
+    """Turn the WhatsApp bridge plugin on in plugin mode and off in legacy mode (WA_PLUGIN_MODE from wa.sh).
+
+    In legacy mode a missing plugin config is fine: the image may predate the plugin.
+    """
+    if mode == "plugin" or (mode == "legacy" and (bot_dir / PLUGIN_CONFIG).exists()):
+        return {**overrides, PLUGIN_CONFIG: {"plugin": {"enabled": mode == "plugin"}}}
+    return overrides
 
 
 def merge(table: Any, values: dict[str, Any], where: str, changes: list[str]) -> None:
@@ -45,5 +57,8 @@ def apply(bot_dir: Path, overrides: dict[str, Any]) -> list[str]:
 
 if __name__ == "__main__":
     (bot_dir,) = (Path("/MaiMBot") / "bots").iterdir()
-    for line in apply(bot_dir, tomllib.loads(OVERRIDES.read_text(encoding="utf-8"))):
+    wanted = with_link_mode(
+        bot_dir, tomllib.loads(OVERRIDES.read_text(encoding="utf-8")), os.environ.get("WA_PLUGIN_MODE")
+    )
+    for line in apply(bot_dir, wanted):
         print(f"changed {line}")

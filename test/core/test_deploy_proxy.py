@@ -18,12 +18,16 @@ WA_SH = DEPLOY / "wa.sh"
 
 
 @dataclass(frozen=True)
-class WaRunOpts:
+class WaRunOpts:  # pylint: disable=too-many-instance-attributes  # one field per fake behaviour
     docker_os: str = "Debian GNU/Linux 13 (trixie)"
     extra_env: dict[str, str] | None = None
     dot_env: bytes | None = None
     image_exists: bool = True
     container_env: str = ""
+    first_adapter_logs: str | None = None  # printed by the first `logs adapter` call instead of a healthy start
+    apply_out: str = ""  # what apply_overrides prints
+    apply_rc: int = 0
+    plugin_in_image: bool = True
 
 
 def _write_exec(path: Path, content: str) -> None:
@@ -49,6 +53,8 @@ def _run_wa(
     bin_dir.mkdir(exist_ok=True)
     log_file = tmp_path / "docker.log"
     log_file.write_text("", encoding="utf-8")
+    if cfg.first_adapter_logs is not None:
+        (tmp_path / "first-logs").write_text(cfg.first_adapter_logs, encoding="utf-8")
 
     inspect_rc = 0 if cfg.image_exists else 1
     _write_exec(
@@ -61,6 +67,24 @@ if [[ "$1" == "info" ]]; then
 fi
 if [[ "$1" == "image" && "$2" == "inspect" ]]; then
   exit {inspect_rc}
+fi
+printf '%s\\n' "${{WA_BRIDGE_TOKEN:-}}" > {str(tmp_path / "bridge-token")!r}
+if [[ "$*" == *" logs "*" adapter"* && -f {str(tmp_path / "first-logs")!r} ]]; then
+  cat {str(tmp_path / "first-logs")!r}
+  rm -f {str(tmp_path / "first-logs")!r}
+  exit 0
+fi
+if [[ "$*" == *" run --rm --no-deps -T --entrypoint test maibot "* ]]; then
+  exit {0 if cfg.plugin_in_image else 1}
+fi
+if [[ "$*" == *" exec -T -e WA_PLUGIN_MODE="* ]]; then
+  printf '%s' {cfg.apply_out!r}
+  exit {cfg.apply_rc}
+fi
+if [[ "$*" == *" logs "* ]]; then
+  printf '%s\\n' 'Bot HTTP 服务已在宿主通道上启动' '个独立插件运行时'
+  printf '%s\\n' '{{"event":"maibot-open"}}' '{{"event":"bridge-welcome"}}' '{{"event":"whatsapp-open"}}'
+  exit 0
 fi
 if [[ "$*" == *" exec -T adapter sh -c "* ]]; then
   env -i PATH="$PATH" {cfg.container_env} sh -c "${{@: -1}}"
@@ -261,3 +285,89 @@ def test_docs_and_templates_use_lf_and_no_em_dashes() -> None:
         assert "\u2014" not in text, f"{path} contains an em dash"
     assert "WA_PROXY=" in (ROOT / ".env.example").read_text(encoding="utf-8")
     assert "WA_PROXY=" in WA_SH.read_text(encoding="utf-8")
+
+
+LEGACY = "ws://127.0.0.1:8001/maim/0123456789abcdef0123456789abcdef/ws"
+BRIDGE = "ws://127.0.0.1:8095/wa-bridge"
+
+
+def _mode_setup(tmp_path: Path, url: str = LEGACY) -> tuple[Path, bytes]:
+    secrets = tmp_path / "adapter.env"
+    secrets.write_text(
+        f"WA_GROUPS=120363000001@g.us\nMAIBOT_URL={url}\nMAIBOT_TOKEN=legacy-tok-123\n", encoding="utf-8"
+    )
+    return secrets, f"WA_LINUX_HOST_GATEWAY=0\nWA_ENV_FILE={secrets}\n".encode()
+
+
+def _secret(secrets: Path, key: str) -> str:
+    return next(
+        line.split("=", 1)[1] for line in secrets.read_text(encoding="utf-8").splitlines() if line.startswith(key)
+    )
+
+
+def test_wa_sh_mode_switches_the_link_and_keeps_the_legacy_url(tmp_path: Path) -> None:
+    """mode plugin points the adapter at the bridge plugin with its own token; mode legacy goes back."""
+    secrets, dot_env = _mode_setup(tmp_path)
+
+    proc, calls, _ = _run_wa(tmp_path, ["mode", "plugin"], WaRunOpts(dot_env=dot_env))
+    assert proc.returncode == 0, proc.stderr
+    assert _secret(secrets, "MAIBOT_URL=") == BRIDGE
+    assert _secret(secrets, "MAIBOT_LEGACY_URL=") == LEGACY
+    token = _secret(secrets, "WA_BRIDGE_TOKEN=")
+    assert len(token) == 48, "a new bridge token, separate from the legacy MAIBOT_TOKEN"
+    assert any("-e WA_PLUGIN_MODE=plugin maibot" in call for call in calls), calls
+    assert calls.index(next(c for c in calls if c.endswith("stop adapter"))) < calls.index(
+        next(c for c in calls if c.endswith("up -d maibot"))
+    ), "the adapter stops before the link changes"
+    assert sum(c.endswith("up -d --force-recreate adapter") for c in calls) == 1, calls
+    assert (tmp_path / "bridge-token").read_text(encoding="utf-8") == token + "\n", "MaiBot gets the bridge token"
+    assert token not in proc.stdout + proc.stderr
+
+    # Same mode again redoes the work (a repair), and keeps the token and the saved legacy URL.
+    proc, calls, _ = _run_wa(tmp_path, ["mode", "plugin"], WaRunOpts(dot_env=dot_env))
+    assert proc.returncode == 0, proc.stderr
+    assert any("-e WA_PLUGIN_MODE=plugin maibot" in call for call in calls), calls
+    assert _secret(secrets, "WA_BRIDGE_TOKEN=") == token
+    assert _secret(secrets, "MAIBOT_LEGACY_URL=") == LEGACY
+
+    proc, calls, _ = _run_wa(tmp_path, ["mode", "legacy"], WaRunOpts(dot_env=dot_env))
+    assert proc.returncode == 0, proc.stderr
+    assert _secret(secrets, "MAIBOT_URL=") == LEGACY
+    assert any("-e WA_PLUGIN_MODE=legacy maibot" in call for call in calls), calls
+    assert (tmp_path / "bridge-token").read_text(encoding="utf-8") == "\n", "legacy mode passes no bridge token"
+
+
+def test_wa_sh_mode_plugin_refuses_an_image_without_the_plugin(tmp_path: Path) -> None:
+    secrets, dot_env = _mode_setup(tmp_path)
+    proc, calls, _ = _run_wa(tmp_path, ["mode", "plugin"], WaRunOpts(dot_env=dot_env, plugin_in_image=False))
+    assert proc.returncode != 0
+    assert "build maibot" in proc.stderr
+    assert _secret(secrets, "MAIBOT_URL=") == LEGACY
+    assert not any(c.endswith("stop adapter") for c in calls), "nothing stopped before the preflight passed"
+
+
+def test_wa_sh_mode_restores_the_url_when_a_step_fails(tmp_path: Path) -> None:
+    secrets, dot_env = _mode_setup(tmp_path)
+    proc, _, _ = _run_wa(tmp_path, ["mode", "plugin"], WaRunOpts(dot_env=dot_env, apply_rc=1))
+    assert proc.returncode != 0
+    assert "MAIBOT_URL restored" in proc.stderr
+    assert _secret(secrets, "MAIBOT_URL=") == LEGACY
+
+
+def test_wa_sh_mode_restarts_maibot_and_the_adapter_once_when_the_plugin_toggles(tmp_path: Path) -> None:
+    _, dot_env = _mode_setup(tmp_path)
+    out = "changed config/builtin_plugins/whatsapp_adapter/config.toml.plugin.enabled: False -> True\n"
+    proc, calls, _ = _run_wa(tmp_path, ["mode", "plugin"], WaRunOpts(dot_env=dot_env, apply_out=out))
+    assert proc.returncode == 0, proc.stderr
+    assert sum(c.endswith("restart maibot") for c in calls) == 1, calls
+    assert sum(c.endswith("up -d --force-recreate adapter") for c in calls) == 1, calls
+
+
+def test_wa_sh_restart_waits_for_the_link_when_whatsapp_opens_first(tmp_path: Path) -> None:
+    """whatsapp-open before the link to MaiBot is a normal start: keep waiting, never fail on it."""
+    _, dot_env = _mode_setup(tmp_path, BRIDGE)
+    # maibot-open alone is not enough in plugin mode: only bridge-welcome means the plugin answered.
+    first = '{"event":"maibot-open"}\n{"event":"whatsapp-open"}\n'
+    proc, _, _ = _run_wa(tmp_path, ["restart"], WaRunOpts(dot_env=dot_env, first_adapter_logs=first))
+    assert proc.returncode == 0, proc.stderr
+    assert "adapter live" in proc.stdout

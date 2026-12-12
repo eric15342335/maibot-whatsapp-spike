@@ -51,8 +51,16 @@ use_linux_override() {
 compose() {
   local files=(-f compose.yml)
   if use_linux_override; then files+=(-f compose.linux.yml); fi
-  docker compose "${files[@]}" "$@"
+  # In plugin mode the bridge plugin in MaiBot checks the adapter's WA_BRIDGE_TOKEN, so compose passes it to MaiBot.
+  # Legacy mode passes nothing. Quotes are stripped the way compose reads the adapter's env file.
+  local token= f=
+  if [[ -f .env ]]; then f=$(sed -n 's/^WA_ENV_FILE=//p' .env | tail -1 | tr -d '\r'); fi
+  if [[ -n $f && -f $f && $(secret_of MAIBOT_URL "$f") == */wa-bridge ]]; then token=$(secret_of WA_BRIDGE_TOKEN "$f"); fi
+  WA_BRIDGE_TOKEN=$token docker compose "${files[@]}" "$@"
 }
+secret_of() { sed -n "s/^$1=//p" "$2" | tail -1 | tr -d '\r' | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/"; }
+# plugin when MAIBOT_URL points at the bridge plugin (docs/bridge-protocol.md), else legacy (maim websocket).
+link_mode() { [[ $(secret_of MAIBOT_URL "$(env_file)") == */wa-bridge ]] && echo plugin || echo legacy; }
 adapter_running() {
   local id
   id=$(compose ps -q --status running adapter) || die "could not check adapter status"
@@ -164,7 +172,18 @@ cmd_configure() {
 cmd_apply() { # MaiBot reloads changed config files itself, so no restart is needed
   compose cp apply_overrides.py maibot:/tmp/apply_overrides.py >/dev/null 2>&1 || die "MaiBot not running; run: deploy/wa.sh up"
   compose cp maibot_overrides.toml maibot:/tmp/maibot_overrides.toml >/dev/null 2>&1
-  compose exec -T maibot /MaiMBot/.venv/bin/python /tmp/apply_overrides.py
+  local out
+  out=$(compose exec -T -e WA_PLUGIN_MODE="$(link_mode)" maibot /MaiMBot/.venv/bin/python /tmp/apply_overrides.py)
+  [[ -z $out ]] || echo "$out"
+  # Turning the bridge plugin on or off takes a MaiBot restart. The adapter shares MaiBot's network, so it restarts too.
+  if [[ $out == *whatsapp_adapter* ]]; then
+    say "bridge plugin switched; restarting MaiBot"
+    local t; t=$(now)
+    local was_up=; adapter_running && was_up=1
+    compose restart maibot >/dev/null
+    wait_maibot "$t"
+    if [[ -n $was_up ]]; then cmd_restart; fi
+  fi
 }
 
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
@@ -181,11 +200,18 @@ wait_maibot() { # wait_maibot [since]: wait for the ready lines, optionally only
 }
 
 wait_adapter() { # wait_adapter <since>
+  # Live means WhatsApp is open and the link to MaiBot is up: maibot-open (legacy) or bridge-welcome (plugin).
+  local link=maibot-open
+  [[ $(link_mode) == plugin ]] && link=bridge-welcome
   for _ in $(seq 60); do
-    local line
-    line=$(compose logs --since "$1" adapter 2>&1 | grep -oE '"event":"(whatsapp-open|stopping|fatal|config-invalid|refused)".*' | tail -1 || true)
-    [[ $line == *whatsapp-open* ]] && { say "adapter live: $line"; return 0; }
-    [[ -n $line ]] && die "adapter failed: $line"
+    local logs line
+    logs=$(compose logs --since "$1" adapter 2>&1)
+    line=$(grep -oE '"event":"(whatsapp-open|stopping|fatal|config-invalid|refused)".*' <<<"$logs" | tail -1 || true)
+    if [[ $line == *whatsapp-open* ]]; then
+      [[ $(grep -c "\"event\":\"$link\"" <<<"$logs") != 0 ]] && { say "adapter live: $line"; return 0; }
+    elif [[ -n $line ]]; then
+      die "adapter failed: $line"
+    fi
     sleep 2
   done
   die "adapter did not connect; run: deploy/wa.sh logs adapter"
@@ -200,6 +226,35 @@ cmd_up() { # LIVE: starts messaging in the allowlisted groups
   local t; t=$(now)
   compose up -d adapter >/dev/null
   wait_adapter "$t"
+}
+
+cmd_mode() { # LIVE: mode plugin|legacy switches how the adapter reaches MaiBot, then restarts both
+  load_env
+  local want=${1:-} old_url=$MAIBOT_URL
+  [[ $want == plugin || $want == legacy ]] || die "usage: wa.sh mode plugin|legacy"
+  # Running it again in the same mode redoes every step, so it also repairs a switch that failed halfway.
+  if [[ $want == plugin ]]; then
+    compose run --rm --no-deps -T --entrypoint test maibot -d /MaiMBot/src/plugins/built_in/whatsapp_adapter ||
+      die "the MaiBot image has no bridge plugin; run: deploy/wa.sh build maibot"
+    [[ -n ${WA_BRIDGE_TOKEN:-} ]] || set_var WA_BRIDGE_TOKEN "$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')"
+    [[ $old_url == */wa-bridge ]] || set_var MAIBOT_LEGACY_URL "$old_url"
+    set_var MAIBOT_URL "ws://127.0.0.1:8095/wa-bridge"
+  else
+    local legacy=${MAIBOT_LEGACY_URL:-}
+    [[ $old_url == */wa-bridge ]] || legacy=$old_url
+    [[ -n $legacy ]] || die "MAIBOT_LEGACY_URL missing in the secrets file"
+    set_var MAIBOT_URL "$legacy"
+  fi
+  # If a later step fails, put the old URL back, so the next up or restart uses the mode that worked.
+  MODE_OLD_URL=$old_url # global: the trap runs after this function's locals are gone
+  trap 'rc=$?; if [[ $rc != 0 ]]; then set_var MAIBOT_URL "$MODE_OLD_URL"; echo "error: mode switch failed; MAIBOT_URL restored, run: deploy/wa.sh up" >&2; fi' EXIT
+  say "switching to $want mode"
+  compose stop adapter >/dev/null # nothing in flight while the link changes; the adapter restarts once, at the end
+  compose up -d maibot >/dev/null
+  wait_maibot
+  cmd_apply # enables or disables the bridge plugin, restarting MaiBot when that changes
+  cmd_restart
+  trap - EXIT
 }
 
 cmd_restart() {
@@ -269,6 +324,7 @@ cmd_status() {
     compose exec -T adapter test -e "$(kill_file)" && echo "traffic: PAUSED (wa.sh resume)" || echo "traffic: flowing"
   fi
   load_env
+  echo "link: $(link_mode)"
   echo "groups: ${WA_GROUPS:-none}"
   local llm=${LLM_BASE_URL:-http://host.docker.internal:8000/v1}
   compose exec -T maibot /MaiMBot/.venv/bin/python -c "import httpx,sys; httpx.get(sys.argv[1]+'/models',timeout=5).raise_for_status()" "$llm" >/dev/null 2>&1 &&
@@ -306,6 +362,7 @@ Daily:
   errors                    recent errors from both services
   pause | resume            stop or restart message flow without stopping the process
   restart                   LIVE restart the adapter (after editing the secrets file)
+  mode plugin|legacy        LIVE reach MaiBot through the bridge plugin or the legacy maim websocket
   apply                     write deploy/maibot_overrides.toml into MaiBot's config (up does this too)
   remove-group <id>         stop serving a group
   stop | down               stop the adapter | stop everything (data kept)
