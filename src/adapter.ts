@@ -70,10 +70,27 @@ export interface WaSocket {
 /** Group metadata as Baileys returns it. Cached whole, because Baileys reads the participant list from the cache when it sends. */
 export type GroupMeta = { subject?: string; participants?: { id: string; lid?: string; phoneNumber?: string }[] }
 
-/** Connection to MaiBot (see maibot.ts). send() resolves when the frame is written to the socket. MaiBot does not acknowledge it. */
+/**
+ * Connection to MaiBot (see maibot.ts and bridge.ts). In legacy mode send() resolves when the frame is written to the
+ * socket, and MaiBot does not acknowledge it. In plugin mode it resolves when MaiBot accepted message `id`, and rejects
+ * with MaiDropped when MaiBot refused it or its fate is unknown.
+ */
 export interface MaiLink {
   readonly connected: boolean
-  send(frame: object): Promise<void>
+  send(frame: object, id?: string): Promise<void>
+}
+
+/** Plugin mode: MaiBot did not take an inbound message. The message is the drop reason for the log. */
+export class MaiDropped extends Error {}
+
+/** Plugin mode: one send that MaiBot waits for. The adapter reports exactly one outcome for it. */
+export interface SendTicket {
+  /** True once the send was handed to Baileys. A cancel no longer stops it, and an error after it reports unknown. */
+  handed: boolean
+  /** Why the send may not be handed to Baileys now (cancelled, deadline or bridge-down), or undefined. */
+  gate(now: number): string | undefined
+  /** Report the outcome. Only the first call counts. `detail` is the reason, or the stanza id for sent. */
+  report(result: 'sent' | 'refused' | 'unknown', detail?: string): void
 }
 
 export type AdapterOptions = Limits & {
@@ -402,19 +419,26 @@ export class Adapter {
     }
   }
   /** Queue a frame received from MaiBot. Returns false if the queue or byte budget is full. */
-  onFrame(raw: unknown): boolean {
+  onFrame(raw: unknown, ticket?: SendTicket): boolean {
     const bytes = frameByteSize(raw)
     if (!this.#outQ.canAccept(bytes)) {
       this.dropped.queue++
       this.#log('drop', { reason: 'queue-full' })
+      ticket?.report('refused', 'queue-full')
       return false
     }
     const { key, chat } = chatQueueTarget(raw)
     const arrived = this.#now()
     const manualGen = chat ? (this.#manualGen.get(chat) ?? 0) : 0
-    if (this.#outQ.push(key, bytes, () => this.deliver(raw, arrived, manualGen, key))) return true
+    // The finally reports a send that ended in an error, so every send in plugin mode gets exactly one result.
+    const job = () =>
+      this.deliver(raw, arrived, manualGen, key, ticket).finally(() =>
+        ticket?.report(ticket.handed ? 'unknown' : 'refused', 'error'),
+      )
+    if (this.#outQ.push(key, bytes, job)) return true
     this.dropped.queue++
     this.#log('drop', { reason: 'queue-full' })
+    ticket?.report('refused', 'queue-full')
     return false
   }
   /** Number of chats with queued sends. */
@@ -687,9 +711,11 @@ export class Adapter {
           segments,
           ...(isManualSelf ? { manualSelf: true, ...(!isGroup ? { peer: chat } : {}) } : {}),
         }),
+        id,
       )
     } catch (e) {
       // MaiBot may not have it, so no receipt. The dedupe key is already saved, so a redelivery is not forwarded twice.
+      if (e instanceof MaiDropped) return void this.#dropIn(e.message, cls)
       return void this.#dropIn('maibot-write-failed', cls, { message: errMessage(e) })
     }
     // An attachment sent without its bytes is logged once MaiBot has the rest of the message.
@@ -798,9 +824,16 @@ export class Adapter {
   }
 
   // outbound
-  async deliver(raw: unknown, arrived: number = this.#now(), manualGen?: number, qkey?: string): Promise<void> {
+  async deliver(
+    raw: unknown,
+    arrived: number = this.#now(),
+    manualGen?: number,
+    qkey?: string,
+    ticket?: SendTicket,
+  ): Promise<void> {
     const reject = (reason: string) => {
       this.#log('reject', { reason })
+      ticket?.report('refused', reason)
     }
     const { store } = this.#o
     let targetGroup = qkey?.startsWith('g|') ? qkey.slice(2) : undefined
@@ -834,6 +867,7 @@ export class Adapter {
     })
     if (!parsed.ok) {
       if (parsed.reason !== 'custom') reject(parsed.reason)
+      else ticket?.report('refused', 'custom')
       return
     }
     const media = parsed.value.media
@@ -859,7 +893,7 @@ export class Adapter {
     const rkey = `${plan.group}|${plan.mid}`
     if (store.outbound(rkey)) return reject('duplicate')
     const queueKey = qkey ?? (plan.private ? `p|${plan.group}` : `g|${plan.group}`)
-    return this.#transmit(plan, rkey, quoted, queueKey, false)
+    return this.#transmit(plan, rkey, quoted, queueKey, false, ticket)
   }
 
   /** Why a planned send may not go out now, or undefined. Shared by the first attempt and the late retry. */
@@ -881,7 +915,8 @@ export class Adapter {
 
   /**
    * Pace and send one planned message. `retry` marks the single late retry: its refusals log send-retry-skipped
-   * instead of reject, and a timeout on it is never watched, so a frame is retried at most once.
+   * instead of reject, and a timeout on it is never watched, so a frame is retried at most once. The retry has no
+   * ticket: its send already reported unknown, which MaiBot counts as sent, so no deadline or bridge check applies.
    */
   async #transmit(
     plan: Planned,
@@ -889,11 +924,15 @@ export class Adapter {
     quoted: WAMessage | undefined,
     qkey: string,
     retry: boolean,
+    ticket?: SendTicket,
   ): Promise<void> {
     const { store } = this.#o
     const reject = (reason: string) => {
       this.#log(retry ? 'send-retry-skipped' : 'reject', { reason })
+      ticket?.report('refused', reason)
     }
+    const early = ticket?.gate(this.#now()) // checked before the rate slot too, so a dead send does not use one
+    if (early) return reject(early)
     if (!this.#takeRateSlot()) {
       if (!retry) this.dropped.rate++
       return reject('rate-cap')
@@ -904,7 +943,9 @@ export class Adapter {
     this.#recentSends.push(start)
     const wait = start - this.#now()
     if (wait > 0) await (this.#o.sleep ?? (ms => new Promise(r => setTimeout(r, ms))))(wait)
-    const why = this.#blocked(plan) // the operator may have pulled the switch during the wait
+    // The operator may have pulled the switch, or the deadline may have passed, during the wait. From here to the
+    // Baileys call nothing awaits, so a cancel cannot slip in between.
+    const why = this.#blocked(plan) ?? ticket?.gate(this.#now())
     if (why) return reject(why)
     if (isStale(plan.time, this.#now() / 1000, this.#o.maxAgeSec)) return reject('stale') // a long wait can age it out
     const wa = this.#wa
@@ -937,16 +978,25 @@ export class Adapter {
             }
       : { text: plan.text, ...(plan.mentions.length ? { mentions: plan.mentions } : {}) }
     const sendOpts = { ...(quoted ? { quoted } : {}), ...(stanzaId ? { messageId: stanzaId } : {}) }
+    const late = ticket?.gate(this.#now()) // checked again: saving the reservation can be slow
+    if (late) return reject(late)
+    if (ticket) ticket.handed = true
     const sending = wa.sendMessage(plan.to, content, sendOpts)
     let result: WAMessage | undefined
     try {
       result = await withTimeout(sending, this.#o.sendTimeoutMs)
     } catch (e) {
       this.#uncertain(rkey, where, errMessage(e))
+      ticket?.report('unknown', e instanceof SendTimeout ? 'timeout' : 'send-failed')
       if (!retry && e instanceof SendTimeout) this.#watchLate(sending, plan, rkey, quoted, qkey)
       return
     }
-    if (!this.#recordSent(plan, rkey, result)) return this.#uncertain(rkey, where, 'no-confirmed-id')
+    if (!this.#recordSent(plan, rkey, result)) {
+      ticket?.report('unknown', 'no-confirmed-id')
+      return this.#uncertain(rkey, where, 'no-confirmed-id')
+    }
+    // The stanza reported to MaiBot is WhatsApp's own message id, without the chat and sender of the wa1 key.
+    ticket?.report('sent', result!.key.id!)
     this.#log('sent', {
       group: where,
       mentions: plan.mentions.length,

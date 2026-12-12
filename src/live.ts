@@ -4,6 +4,7 @@ import { chmodSync, lstatSync, mkdirSync, readdirSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { generateMessageIDV2, jidNormalizedUser, proto, type WAMessage } from 'baileys'
 import { Adapter, redact, type GroupMeta, type Log, type MediaDownloader, type WaSocket } from './adapter.ts'
+import { BridgeClient } from './bridge.ts'
 import type { Config } from './config.ts'
 import { MaiClient } from './maibot.ts'
 import { createWaProxyTransport } from './proxy.ts'
@@ -54,6 +55,9 @@ export type LiveDeps = {
   maiClient?: (
     o: ConstructorParameters<typeof MaiClient>[0],
   ) => Pick<MaiClient, 'connected' | 'send' | 'start' | 'stop'>
+  bridgeClient?: (
+    o: ConstructorParameters<typeof BridgeClient>[0],
+  ) => Pick<BridgeClient, 'connected' | 'send' | 'start' | 'stop' | 'setState' | 'setPairing'>
   sleep?: (ms: number) => Promise<void>
   /** Test hook: shutdown drain bound in ms. */
   drainMs?: number
@@ -176,7 +180,19 @@ export async function runLive(
     let stopping = false
     let sock: LiveSocket | null = null
 
-    mai = (deps.maiClient ?? (o => new MaiClient(o)))({
+    // Plugin mode: the bridge also carries the WhatsApp state and pairing data to MaiBot's WebUI.
+    const bridge =
+      cfg.maibotMode === 'plugin'
+        ? (deps.bridgeClient ?? (o => new BridgeClient(o)))({
+            url: cfg.maibotUrl,
+            token: cfg.maibotToken,
+            account: cfg.botJid,
+            log,
+            onSend: (f, ticket) => adapter.onFrame(f, ticket),
+            onFatal: reason => void stop(reason),
+          })
+        : undefined
+    mai = (bridge ? () => bridge : (deps.maiClient ?? (o => new MaiClient(o))))({
       url: cfg.maibotUrl,
       token: cfg.maibotToken,
       log,
@@ -275,17 +291,22 @@ export async function runLive(
         getMessage: adapter.getMessage,
       })
       sock = s
+      bridge?.setPairing({ qr: null, code: null }) // pairing data of a replaced socket is void
+      bridge?.setState('connecting', false)
       let paired = false // one pairing code per socket; a replacement socket may ask again
+      let opened = false // a pairing code that arrives after the socket opened is not published
       s.ev.on('creds.update', () => {
         // Saves run one after another, and shutdown waits for the last one.
         credsSaving = credsSaving.then(() => saveSecure()).catch(e => log('error', { message: redact(String(e)) }))
       })
       s.ev.on('connection.update', async (u: any) => {
         try {
+          if (typeof u?.qr === 'string' && sock === s) bridge?.setPairing({ qr: u.qr })
           if (u?.qr && !paired && !s.authState?.creds?.registered && s.requestPairingCode) {
             paired = true
             const code = await s.requestPairingCode(cfg.botJid.split('@')[0]!)
             deps.onPairingCode?.(code)
+            if (sock === s && !opened) bridge?.setPairing({ code })
           }
           if (u?.reachoutTimeLock && sock === s) {
             const lock = u.reachoutTimeLock
@@ -300,6 +321,9 @@ export async function runLive(
             adapter.sendsEnabled.clear() // no group sends until membership is confirmed on this socket
             adapter.whatsappVerified = true // checkIdentity passed, so private replies may go out during the group checks
             adapter.attach(s) // listen now, so messages arriving during the group checks are not lost
+            opened = true
+            bridge?.setPairing({ qr: null, code: null })
+            bridge?.setState('open', false)
             let current: boolean
             try {
               current = await loadGroups(s)
@@ -313,11 +337,14 @@ export async function runLive(
             if (!current) return
             attempts = 0 // reset only after a verified connection, so a link that drops during checks still counts
             log('whatsapp-open', { groups: cfg.allGroups ? 'all' : adapter.sendsEnabled.size })
+            bridge?.setState('open', true)
           }
           if (u?.connection === 'close') {
             if (sock !== s) return // an older socket; its replacement is already running
             adapter.detach()
             sock = null
+            bridge?.setPairing({ qr: null, code: null })
+            bridge?.setState('closed', false)
             if (stopping) return
             const code = u?.lastDisconnect?.error?.output?.statusCode
             const fatal = FATAL.get(code)

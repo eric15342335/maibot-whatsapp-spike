@@ -5,6 +5,8 @@ export const PN_JID = /^\d{1,20}@s\.whatsapp\.net$/
 export const LID_JID = /^\d{1,25}@lid$/
 export const GROUP_JID = /^\d{5,25}(?:-\d{5,15})?@g\.us$/
 const MAIBOT_URL = /^ws:\/\/(127\.0\.0\.1|localhost|\[::1\]):(\d{1,5})\/maim\/[0-9a-f]{32}\/ws$/
+// The plugin binds 127.0.0.1 only, so plugin mode accepts no other host.
+const BRIDGE_URL = /^ws:\/\/(127\.0\.0\.1):(\d{1,5})\/wa-bridge$/
 export const LIVE_ACK = 'account-may-be-restricted'
 
 export type Limits = {
@@ -31,6 +33,8 @@ export type Config = Limits & {
   /** Allow every WhatsApp group the account belongs to (set via WA_GROUPS=*). */
   allGroups: boolean
   maibotUrl: string
+  /** legacy: the maim_message websocket. plugin: the WhatsApp bridge plugin inside MaiBot (docs/bridge-protocol.md). */
+  maibotMode: 'legacy' | 'plugin'
   maibotToken: string
   authDir: string
   stateDir: string
@@ -187,11 +191,13 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     }
   }
   const maibotUrl = env.MAIBOT_URL ?? ''
-  const m = MAIBOT_URL.exec(maibotUrl)
+  const bridge = BRIDGE_URL.exec(maibotUrl)
+  const m = bridge ?? MAIBOT_URL.exec(maibotUrl)
   if (!m || Number(m[2]) < 1 || Number(m[2]) > 65535)
-    errors.push('MAIBOT_URL must be ws://<loopback>:<port>/maim/<32-hex bot id>/ws')
-  const maibotToken = env.MAIBOT_TOKEN ?? ''
-  if (maibotToken.trim().length < 8) errors.push('MAIBOT_TOKEN must be set (>= 8 chars) in the environment')
+    errors.push('MAIBOT_URL must be ws://<loopback>:<port>/maim/<32-hex bot id>/ws or ws://127.0.0.1:<port>/wa-bridge')
+  const tokenVar = bridge ? 'WA_BRIDGE_TOKEN' : 'MAIBOT_TOKEN'
+  const maibotToken = env[tokenVar] ?? ''
+  if (maibotToken.trim().length < 8) errors.push(`${tokenVar} must be set (>= 8 chars) in the environment`)
   const authDir = env.WA_AUTH_DIR ?? ''
   const stateDir = env.WA_STATE_DIR ?? ''
   if (!isAbsolute(authDir)) errors.push('WA_AUTH_DIR must be an absolute path')
@@ -219,6 +225,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     groups,
     allGroups,
     maibotUrl,
+    maibotMode: bridge ? 'plugin' : 'legacy',
     maibotToken,
     authDir,
     stateDir,

@@ -682,6 +682,7 @@ test('runLive downloads inbound images as a stream with an abort signal', async 
       groups: [A],
       allGroups: false,
       maibotUrl: `ws://127.0.0.1:8000/maim/${'a'.repeat(32)}/ws`,
+      maibotMode: 'legacy',
       maibotToken: 'secret-token-1',
       authDir,
       stateDir,

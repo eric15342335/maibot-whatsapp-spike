@@ -9,6 +9,10 @@ export type MaiClientOptions = {
   token: string
   onFrame: (data: Buffer) => void
   onFatal?: (reason: string) => void
+  /** Called once each socket opens, before any frame from MaiBot is read. */
+  onOpen?: () => void
+  /** Called once each socket closes, before a reconnect is scheduled. */
+  onClose?: () => void
   log?: Log
   minBackoffMs?: number
   maxBackoffMs?: number
@@ -102,6 +106,7 @@ export class MaiClient implements MaiLink {
         ws.ping()
       }, this.o.heartbeatMs ?? 30_000).unref()
       ws.once('close', () => clearInterval(beat))
+      this.o.onOpen?.()
     })
     ws.on('message', (data: Buffer) => this.o.onFrame(data))
     ws.on('error', e => log('maibot-error', { message: redact((e as Error).message) }))
@@ -109,6 +114,7 @@ export class MaiClient implements MaiLink {
       ws.removeAllListeners('message')
       if (this.ws === ws) this.ws = null
       log('maibot-close', { code })
+      this.o.onClose?.()
       if (this.stopped) return
       if (code === 1008) {
         // 1008: MaiBot rejected the token or bot ID, so retrying will not help.
