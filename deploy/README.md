@@ -92,6 +92,18 @@ This example shows how the pilot host connects MaiBot to its own embedding serve
 
 After switching models, memory vectors must be rebuilt, and the sticker index refills itself in the background (4 stickers every `emoji.check_interval` minutes).
 
+## Plugin mode (adapter in the WebUI)
+
+By default the adapter reaches MaiBot over the legacy maim websocket. In plugin mode it connects to the WhatsApp bridge plugin that ships in the MaiBot image instead. The adapter then appears in the WebUI adapter panel with a connection badge, MaiBot learns whether each reply was really sent, and the WebUI shows a QR code while the account is not linked.
+
+| Want | Command |
+| --- | --- |
+| Switch to plugin mode | `deploy/wa.sh mode plugin` |
+| Go back to legacy mode | `deploy/wa.sh mode legacy` |
+| See the current mode | `deploy/wa.sh status` (`link:`) |
+
+Each switch rewrites `MAIBOT_URL` in the secrets file, turns the plugin on or off, and restarts MaiBot and the adapter (about a minute). Both modes use the same token, groups and WhatsApp session, and message ids stay MaiBot's own, so quotes keep working across a switch.
+
 ## Upgrading MaiBot
 
 A new MaiBot pin can change its data for good. The move from 03347c9 to f24e0f9 migrates the bot database from schema v48 to v63, and the old version refuses to open it afterwards. It also drops the `expires_at` column from the host's `sessions.sqlite3`, which the old WebUI still expects. Back up the MaiBot volumes before the first start on a new pin.

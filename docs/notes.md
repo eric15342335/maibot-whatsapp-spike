@@ -4,6 +4,8 @@ This document lists the facts that the adapter depends on, read from the pinned 
 
 ## MaiBot contracts
 
+The table covers legacy mode (the maim gateway). In plugin mode the adapter talks to the bridge plugin instead; that contract, including how send results reach MaiBot, is in [bridge-protocol.md](bridge-protocol.md). The inbound and outbound frame shapes are the same in both modes.
+
 | Topic | What MaiBot does | What the adapter does |
 | --- | --- | --- |
 | Gateway | Uses route `/maim/<32-hex bot id>/ws`. The host forwards requests to the worker over a Unix socket and passes only the `authorization`, `platform`, `x-apikey`, `x-platform`, and `x-uuid` headers | Sends the raw token in `authorization` and `whatsapp` in `platform` |
@@ -29,6 +31,7 @@ Each adapter process supports one bot account. MaiBot's outbound frames can omit
 Both directions deliver each message at most once.
 
 - Inbound: the adapter saves the deduplication key before sending the frame to MaiBot. If the process crashes or MaiBot is down between those two steps, that message is lost.
+- Plugin mode adds acknowledgements: the read receipt waits for the plugin's `inbound_result`, and every send reports `sent`, `refused` or `unknown` to MaiBot (see [bridge-protocol.md](bridge-protocol.md)). Delivery stays at most once.
 - Outbound: the adapter saves a reservation before sending. A send that fails before the send timeout, or that WhatsApp confirms without a usable message ID, is marked `uncertain` and is not retried. A send that times out and then fails late gets one retry (see "Late send results and the one retry").
 - `sent` means that Baileys relayed the message, that is, finished writing it to its socket. At that point WhatsApp shows it as pending; the adapter waits for no delivery confirmation.
 - The adapter does not send a message ID echo to MaiBot. An echo would update only MaiBot's database, while the planner's live history keeps the original ID that the planner needs when someone quotes the bot. When someone quotes the bot, the adapter passes MaiBot's own ID for that message, found through the outbound reservation.

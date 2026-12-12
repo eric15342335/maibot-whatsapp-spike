@@ -1,6 +1,6 @@
 # Plan: run the WhatsApp adapter as a MaiBot adapter plugin
 
-Status: in progress (phase 0 done, phases 1 to 4 being built). Written 2026-12-12 against MaiBot dev f24e0f976 (host 1.4.10, plugin SDK 2.24.0). Revised the same day after one review round (GPT-6.2 Sol xhigh and Opus 5.5); the review log is at the end.
+Status: phases 0 to 5 built and reviewed; rehearsal on a copy of production passed; cutover (phase 6) waits for the signed commits. Written 2026-12-12 against MaiBot dev f24e0f976 (host 1.4.10, plugin SDK 2.24.0). Revised the same day after one review round (GPT-6.2 Sol xhigh and Opus 5.5); the review log is at the end.
 
 ## Why
 
@@ -260,3 +260,40 @@ Accepted:
 - Inbound files by reference listed as a later option (Opus).
 
 Rejected: none.
+
+## Code review log (round 1)
+
+Reviewers: two GPT-6.2 Sol (xhigh, Codex) and one Opus 5.5, on the whole change after phases 1 to 5. All three said to fix the high and medium findings before cutover. Reports: `logs/reviews/plugin-code-sol1.md`, `plugin-code-sol2.md`, `plugin-code-opus.md` (local).
+
+Accepted and fixed:
+
+- A reload with a send already in WhatsApp's hands was recorded as failed (both Sol, high): MaiBot patch 9 records such an interrupted WhatsApp send as sent, uncertain.
+- `wait_adapter` failed a healthy start when WhatsApp opened first, and accepted `maibot-open` in plugin mode (all three): it now keeps waiting and requires `bridge-welcome` in plugin mode.
+- A failed `wa.sh mode` blocked a retry (all three): the switch checks the image first, stops the adapter, restores the old URL on failure, and redoes every step when run again. The adapter restarts once.
+- Results lost across a reconnect (both Sol): `result_ack`, with unacknowledged results replayed to the same plugin instance.
+- An adapter restart left sends waiting 160 s (Opus): `hello` carries a `session`; a new one settles pending sends at once.
+- Frames over the adapter's 16 MiB limit and multi-file replies (Opus, Sol): refused before writing.
+- Write errors after a write started, and cancellation during a write (Opus, Sol): no longer reported as a guaranteed non-send; `cancel` covers both.
+- `update_state` never retried and could be cut off halfway (Opus, Sol): one readiness task with retries and reconciliation.
+- Frames from a replaced connection, inbound id mismatch, stale pairing data, QR expiry, plugin-mode URL hosts, the WebUI port field (all low or medium): fixed as described in `docs/bridge-protocol.md`.
+- The file fetch could read other local routes and skipped the checksum (Sol): only MaiBot's transfer route, with the `ETag` SHA-256 checked.
+- Reply ids built in the same millisecond collided (both Sol): MaiBot patch 10 adds a random suffix.
+- The bridge token equalled the legacy token, which the WebUI shows, and reached MaiBot in legacy mode (Sol, Opus): a separate `WA_BRIDGE_TOKEN`, passed only in plugin mode.
+- A deadline check before a slow disk write (Sol): checked again just before the Baileys call.
+
+Not fixed, with reasons:
+
+- A cancelled send still waits out its pacing slot (Sol, medium): the pacing interval in production is 2 s.
+- One slow `inbound_result` delays the inbound queue by up to 15 s (Sol, medium): the plugin answers at once unless it is wedged, and then every route is down anyway.
+- Binary websocket frames are accepted as JSON (Sol, low): both peers are ours and send text.
+- Scanning the WebUI QR with another phone links the wrong account and the identity check then stops the adapter on every start (Opus, low): the WebUI needs the owner's password; recovery is `wa.sh unpair`.
+- An adapter restart loses its unacknowledged results (both Sol): MaiBot counts those sends as sent, uncertain, as legacy mode always did.
+
+## Rehearsal (2026-12-12, N100)
+
+On a copy of the production MaiBot volumes, with the rehearsal image and a fake adapter (no WhatsApp account involved):
+
+- The image built with the plugin. The plugin started disabled, `apply_overrides` in plugin mode enabled it, and after a restart MaiBot loaded it.
+- A wrong token was refused with 1008. A synthetic DM was accepted, and the real planner's replies reached the fake adapter with the right DM target, per-attempt ids and `result_ack`.
+- Readiness went down on disconnect and up again on reconnect. The rehearsal MaiBot used about 570 MiB next to production's 1.1 GiB.
+- MaiBot logs one "配置变更同步失败" error when the plugin's `enabled` flips while it runs; the following restart in `wa.sh apply` makes it harmless.

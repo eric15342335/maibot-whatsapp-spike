@@ -1,6 +1,6 @@
 # MaiBot WhatsApp group adapter
 
-This adapter connects allowlisted WhatsApp groups (and private chats when `WA_PRIVATE_CHATS=1`) to MaiBot's maim gateway through Baileys. It sends and receives text, mentions, quotes, images, and stickers in both directions, and sends MaiBot's files as WhatsApp documents. Messages that the account owner types on the phone go to MaiBot as the bot's own history and stop the bot's pending replies in that chat.
+This adapter connects allowlisted WhatsApp groups (and private chats when `WA_PRIVATE_CHATS=1`) to MaiBot through Baileys. It reaches MaiBot in one of two modes: through the WhatsApp bridge plugin inside MaiBot (plugin mode, listed in the WebUI adapter panel, see [docs/bridge-protocol.md](docs/bridge-protocol.md)), or through MaiBot's legacy maim gateway (legacy mode). It sends and receives text, mentions, quotes, images, and stickers in both directions, and sends MaiBot's files as WhatsApp documents. Messages that the account owner types on the phone go to MaiBot as the bot's own history and stop the bot's pending replies in that chat.
 
 To run the adapter with MaiBot in Docker, follow [deploy/README.md](deploy/README.md). [docs/notes.md](docs/notes.md) explains the MaiBot contracts, delivery, queues, retries, media, and the proxy.
 
@@ -46,7 +46,8 @@ Stryker skips `test/e2e.test.ts`. Its `tsconfigFile` points to a file that does 
 | `src/translate.ts` | Converts between WhatsApp messages and MaiBot frames, and validates outbound frames. No input/output (I/O) |
 | `src/store.ts` | State on disk: phone number and LID pairs, group members, deduplication keys, and outbound reservations |
 | `src/adapter.ts` | Inbound and outbound flow, queues, rate limits, and the kill switch |
-| `src/maibot.ts` | WebSocket client for the maim gateway |
+| `src/maibot.ts` | WebSocket client for the maim gateway, with reconnects. Plugin mode reuses it |
+| `src/bridge.ts` | Plugin mode: the bridge protocol on top of that client (handshake, inbound results, send tickets, result outbox) |
 | `src/proxy.ts` | Outbound HTTP and HTTPS proxy transport for WhatsApp sockets and fetch |
 | `src/live.ts` | Baileys session: authentication directory, pairing, identity and group checks, and reconnects |
 | `src/groups.ts` | One-time pairing and group listing helper (`--list-groups`) |
@@ -56,11 +57,13 @@ Stryker skips `test/e2e.test.ts`. Its `tsconfigFile` points to a file that does 
 | `test/fixtures/server.py` | Test-only MaiBot gateway with a fake brain. Do not deploy it |
 | `docs/notes.md` | MaiBot and Baileys contracts the adapter depends on, and how the adapter works internally |
 | `deploy/` | Docker pilot: `compose.yml`, `wa.sh` control script, `AGENTS.md` for AI agents, and `maibot_patches.py` local MaiBot fixes |
+| `deploy/maibot-plugin/whatsapp_adapter/` | The MaiBot bridge plugin (Python), shipped in the MaiBot image |
+| `docs/bridge-protocol.md` | The contract between the adapter and the bridge plugin |
 
 ## Running the standalone adapter
 
 1. Copy `.env.example` to a file outside the repository, run `chmod 600` on it, and fill in the real values. A configuration error names the invalid variable without printing its value.
-2. Start MaiBot with token authentication enabled, the gateway bound to loopback, and the bot account listed in `bot.platforms` (for example, `["whatsapp:<bot digits>@s.whatsapp.net"]`). Without that entry, MaiBot drops every reply.
+2. Start MaiBot. In legacy mode, enable token authentication, bind the gateway to loopback, and list the bot account in `bot.platforms` (for example, `["whatsapp:<bot digits>@s.whatsapp.net"]`); without that entry, MaiBot drops every reply. In plugin mode, install and enable the bridge plugin and set the same `WA_BRIDGE_TOKEN` for MaiBot and the adapter; `MAIBOT_URL` is then `ws://127.0.0.1:8095/wa-bridge`.
 3. Create `WA_AUTH_DIR` and `WA_STATE_DIR` as empty directories on a local disk, owned by the service user. The adapter refuses directories that contain unrelated files.
 4. Start the adapter on Linux or in Docker. It refuses to run on Windows because it cannot protect `WA_AUTH_DIR` with file modes there. Unofficial clients can cause a WhatsApp account to be restricted, so the adapter also requires `WA_LIVE_ACK`:
 
@@ -96,7 +99,7 @@ The adapter logs JSON to standard error (stderr). It stops if the paired account
 - An animated (Lottie) sticker reaches MaiBot as its built-in PNG preview, as an `emoji`. One without a usable preview is dropped, but when the owner sends one it still stops the bot's pending replies in that chat.
 - A video, document or other file over 2 MiB, a voice note over 16 MiB, an image or sticker over 8 MiB, or an attachment that fails to download reaches MaiBot as a `file` segment with its name, size and type but no bytes, plus its caption.
 - Files MaiBot sends go out as WhatsApp documents of up to 8 MiB, with the reply text as their caption. MaiBot itself refuses a file over 8 MiB or an empty one before sending it; the model sees the error, and the adapter logs nothing.
-- The adapter refuses a whole reply whose file has a name ending in a type that runs, installs or shows active content, such as `.exe`, `.apk`, `.js` or `.html` (`reject` with `file-blocked-type`), or whose bytes are missing, too large or invalid (`file-missing-data`, `file-too-large`, `file-invalid`). MaiBot still counts such a reply as sent.
+- The adapter refuses a whole reply whose file has a name ending in a type that runs, installs or shows active content, such as `.exe`, `.apk`, `.js` or `.html` (`reject` with `file-blocked-type`), or whose bytes are missing, too large or invalid (`file-missing-data`, `file-too-large`, `file-invalid`). In legacy mode MaiBot still counts such a reply as sent; in plugin mode it records the send as failed.
 - `sent` means Baileys relayed the message to WhatsApp, not that anyone has received it. The adapter's own routine log lines carry no file names.
 - MaiBot keeps a forwarded file's base64 in memory and in its message database until the chat history is cleared, so files make MaiBot's database grow.
 - In private chats, the bot can reply only to people who wrote to it first.

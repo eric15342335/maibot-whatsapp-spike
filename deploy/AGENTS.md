@@ -5,7 +5,7 @@ Everything goes through `deploy/wa.sh`. Run `deploy/wa.sh help` for the command 
 ## Rules
 
 - Commands marked LIVE in `help` (`up`, `add-group`, `restart`, `groups`) connect to the live WhatsApp account. Run them when asked to deploy, pair, or operate the bot. Ask first only when the target group ID is ambiguous or when the request is limited to offline work. `groups` pauses a running adapter while fetching the group list and restarts it afterward.
-- Keep the secrets file, `MAIBOT_TOKEN`, and chat text from logs out of git and chat replies. `wa.sh logs maibot` hides the WebUI password; run `wa.sh webui` when asked for the login.
+- Keep the secrets file, `MAIBOT_TOKEN`, `WA_BRIDGE_TOKEN`, and chat text from logs out of git and chat replies. `wa.sh logs maibot` hides the WebUI password; run `wa.sh webui` when asked for the login.
 - Only one WhatsApp connection may use a session at a time, so do not run concurrent `groups` commands.
 - Where to change settings:
   - `configure` is for first setup only. Running it again rewrites everything it sets (model providers, task models, nickname, context size, chat prompts, `/clear` users, and the personality library), including WebUI changes to them.
@@ -26,6 +26,7 @@ Everything goes through `deploy/wa.sh`. Run `deploy/wa.sh help` for the command 
 | "Add or edit a personality" | Change it in the MaiBot WebUI > 人格. On first setup, `configure` adds each `deploy/personality_<name>.toml` to the library unselected |
 | "Let someone use /clear" | Add their ID to the `core.clear` command permission in the MaiBot WebUI. On first setup, `configure` reads `BOT_CLEAR_USERS` |
 | Fresh machine | `init`, edit `WA_BOT_JID`, `build`, `configure`, `groups` (enter the pairing code on the phone), `add-group`, `up` |
+| "Show the adapter in the WebUI" / roll that back | `wa.sh mode plugin` / `wa.sh mode legacy` (restarts MaiBot and the adapter; `wa.sh status` shows the current `link`) |
 
 ## Where things are
 
@@ -47,8 +48,9 @@ Secrets file keys:
 | --- | --- |
 | `WA_BOT_JID` | The bot's WhatsApp account, such as `85291234567@s.whatsapp.net` |
 | `WA_GROUPS` | Allowed group IDs, comma-separated |
-| `MAIBOT_URL` | Set by `configure` |
-| `MAIBOT_TOKEN`, `WA_LIVE_ACK` | Set by `init` |
+| `MAIBOT_URL` | Set by `configure` (legacy mode). `mode plugin` changes it to `ws://127.0.0.1:8095/wa-bridge` and keeps the old value in `MAIBOT_LEGACY_URL` |
+| `MAIBOT_TOKEN`, `WA_LIVE_ACK` | Set by `init`. `MAIBOT_TOKEN` is the legacy gateway token |
+| `WA_BRIDGE_TOKEN` | Plugin mode only: created by the first `mode plugin`. `wa.sh` passes it to MaiBot only while in plugin mode |
 | `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` | The LLM server, read by `configure` only |
 | `LLM_REASONING_EFFORT` | Read by `configure` only. Default is `low` because higher effort made the utils model hit its token limit. `none` omits the parameter |
 | `BOT_NICKNAME` | Read by `configure` only |
@@ -74,7 +76,8 @@ Adapter log lines are JSON. Main events:
 | `send-failed-late` | A send that had timed out failed later, so it was not posted; `reason` is the error. One retry follows if allowed |
 | `send-retry` | The single retry of a `send-failed-late` frame starts (`group`). It then logs `sent` with `retry=true`, or `send-uncertain` |
 | `send-retry-skipped` | No retry ran: `reason` is `stale`, `kill-switch`, `whatsapp-down`, `sends-disabled`, `account-restricted`, `rate-cap`, `queue-full`, or `not-failed` |
-| `maibot-close`, `maibot-error` | Link to MaiBot dropped; the adapter reconnects |
+| `maibot-close`, `maibot-error` | Link to MaiBot dropped; the adapter reconnects. In plugin mode, `code=1012` is a plugin reload (normal) and `code=1008` a wrong token (the adapter stops) |
+| `bridge-welcome` | Plugin mode: the bridge plugin answered the handshake. `new_instance=true` after a plugin reload, when queued sends from before it are dropped |
 | `whatsapp-reconnect` | WhatsApp link dropped; the adapter is retrying |
 | `stopping` | Process is exiting; `reason` gives the cause (`logged-out` means you must pair again) |
 | `shutdown-drain` | Normal stop only (see "Shutdown drain" in `docs/notes.md`). `left` is how many replies were still queued and lost (they log as rejected), and `waited_ms` is how long the drain took |
@@ -94,9 +97,10 @@ Every inbound message that does not reach MaiBot logs one `drop` line. A group d
 | `not-a-user`, `foreign-from-me`, `bad-id` | Malformed sender, a `fromMe` message from another number, or a bad message ID |
 | `duplicate`, `own-echo` | Already forwarded, or the echo of the bot's own reply |
 | `kill-switch`, `maibot-down`, `maibot-write-failed`, `queue-full`, `not-notify` | Traffic paused; MaiBot link down; the write to MaiBot failed (`message`); inbound queue full; history or offline-delivered upserts (`count`; echoes of the bot's own sends are not counted) |
+| `maibot-refused`, `maibot-unknown` | Plugin mode: MaiBot refused the message (for example the plugin was not ready), or no answer came within 15 s. No read receipt is sent |
 | `media-too-large`, `media-unsupported`, `media-download-failed`, `media-invalid` | With `kept=metadata`: the message was still forwarded, but the attachment went as name, size and type only. Limits: files 2 MiB, voice 16 MiB, images and stickers 8 MiB. `category` and `status` explain a failed download |
 
-Most `reject` reasons name the check that failed. These ones concern files MaiBot sends, which go out as WhatsApp documents of up to 8 MiB. MaiBot still counts a reply the adapter refused as sent. A file over 8 MiB or an empty one never gets this far: MaiBot refuses it before sending, the model sees the error, and the adapter logs nothing.
+Most `reject` reasons name the check that failed. These ones concern files MaiBot sends, which go out as WhatsApp documents of up to 8 MiB. In legacy mode MaiBot still counts a reply the adapter refused as sent. In plugin mode it records a failure, except for takeover, kill switch, restriction, rate cap, full queue, duplicate and stale refusals, which it still counts as sent so the planner does not retry them (`docs/bridge-protocol.md`). A file over 8 MiB or an empty one never gets this far: MaiBot refuses it before sending, the model sees the error, and the adapter logs nothing.
 
 | `reason` | Cause |
 | --- | --- |
